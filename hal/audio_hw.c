@@ -10852,6 +10852,20 @@ static int adev_open(const hw_module_t *module, const char *name,
     audio_extn_sound_trigger_update_battery_status(adev->is_charging);
     audio_extn_audiozoom_init();
     pthread_mutex_unlock(&adev->lock);
+
+    /*
+     * 麦克风修复见 MIC-ROOTCAUSE-batch16.md：
+     * 采集 COPP 拓扑 0x10018001（app_type 69938 解析出来的那个）在 DSP 侧
+     * 开流会成功但数据全零；换成别的拓扑（如 69948 -> 0x10010315）就正常。
+     * 修法在 configs 的 audio_io_policy.conf 里把采集 app_type 换成 69948，
+     * 这里不需要额外动作。
+     *
+     * 曾经在这里调过 platform_snd_card_update() 想去补发 ACDB 的
+     * CORE_CUSTOM_TOPOLOGIES，实测该路径在本机静默失败（dlsym 有符号、
+     * 但调用后既无日志也无 ADM_CMD_ADD_TOPOLOGIES），且 0x10018001 即便
+     * 注册成功也不产出数据，故已移除。
+     */
+
     /* Allocate memory for Device config params */
     adev->device_cfg_params = (struct audio_device_config_param*)
                                   calloc(platform_get_max_codec_backend(),
