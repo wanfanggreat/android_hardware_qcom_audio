@@ -432,15 +432,17 @@ int speaker_rotation_apply(struct audio_device *adev)
 #define CALIB_RETRY_COUNT 10
 #define CALIB_RETRY_DELAY_US (100 * 1000)
 
-/* Stock audio_extn_read_from_file(): file must be 1..31 bytes, parsed
- * with strtol(buf, &end, 0); no trailing characters allowed (a trailing
- * newline therefore fails, exactly as on stock), errno must be zero.
+/* Stock audio_extn_read_from_file(): file must be 1..32 bytes (32-bit
+ * stock: 0 < len < 0x21; 64-bit stock: (len - 1) < 0x20), parsed with
+ * strtol(buf, &end, 0); no trailing characters allowed (a trailing
+ * newline therefore fails, exactly as on stock: the stock writer emits
+ * sprintf() text with no newline), errno must be zero.
  */
 static int read_calibration_file(const char *path, uint32_t *out)
 {
-    char buf[32];
+    char buf[33];
     char *end = NULL;
-    long len;
+    long len = -1;
     long value;
     FILE *fp;
 
@@ -450,7 +452,7 @@ static int read_calibration_file(const char *path, uint32_t *out)
         return -EINVAL;
     }
 
-    if (fseek(fp, 0, SEEK_END) != 0 || (len = ftell(fp)) < 1 || len >= 0x20 ||
+    if (fseek(fp, 0, SEEK_END) != 0 || (len = ftell(fp)) < 1 || len > 0x20 ||
         ferror(fp)) {
         ALOGE("%s: %s file read error, length %ld", __func__, path, len);
         fclose(fp);
@@ -468,6 +470,12 @@ static int read_calibration_file(const char *path, uint32_t *out)
 
     errno = 0;
     value = strtol(buf, &end, 0);
+    if (value < INT32_MIN || value > INT32_MAX) {
+        /* fp is already closed above, as in stock after fgets(). */
+        ALOGE("%s: %s parse failure (value %ld outside int32 range)",
+              __func__, path, value);
+        return -EINVAL;
+    }
     if (errno != 0 || end == buf || *end != '\0') {
         ALOGE("%s: %s parse failure (strtol errno %d, trailing '%s')",
               __func__, path, errno, end ? end : "(null)");
