@@ -4002,6 +4002,13 @@ int start_output_stream(struct stream_out *out)
         voice_set_device_mute_flag(adev, true);
     }
 
+    /* (Re)apply the cached four-speaker rotation after routing a
+     * speaker stream (also covers pause/resume restarts).  No-op for
+     * non-speaker devices and in call modes.
+     */
+    if (is_speaker_active || is_speaker_safe_active)
+        platform_apply_speaker_rotation(adev);
+
     if (audio_extn_ext_hw_plugin_usecase_start(adev->ext_hw_plugin, uc_info))
         ALOGE("%s: failed to start ext hw plugin", __func__);
 
@@ -8888,6 +8895,19 @@ static int adev_set_parameters(struct audio_hw_device *dev, const char *kvpairs)
             if (!audio_extn_is_maxx_audio_enabled())
                 platform_check_and_set_swap_lr_channels(adev, reverse_speakers);
         }
+    }
+
+    /* Lenovo four-speaker panel orientation: drives the CS35L41 CH_BAL
+     * coefficients independently of the standard "rotation" parameter
+     * above (which keeps its existing Swap channel behaviour).  When
+     * the key is absent the cached degree is kept; the
+     * vendor.audio.hal.speaker.degree property fallback is resolved
+     * lazily on first apply inside speaker_rotation.c.
+     */
+    ret = str_parms_get_int(parms, "gsensor_rotation", &val);
+    if (ret >= 0) {
+        if (platform_set_speaker_rotation(adev, val) < 0)
+            status = -EINVAL;
     }
 
     ret = str_parms_get_str(parms, AUDIO_PARAMETER_KEY_BT_SCO_WB, value, sizeof(value));

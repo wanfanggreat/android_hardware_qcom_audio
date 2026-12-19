@@ -42,6 +42,7 @@
 #include <unistd.h>
 #include "platform.h"
 #include "audio_extn.h"
+#include "speaker_rotation.h"
 #include "acdb.h"
 #include "voice_extn.h"
 #include "edid.h"
@@ -6769,6 +6770,13 @@ snd_device_t platform_get_output_snd_device(void *platform, struct stream_out *o
         ALOGE("%s: Unknown device(s) %#x", __func__, get_device_types(&devices));
     }
 exit:
+    /* Stock parity: re-apply the cached four-speaker CH_BAL degree
+     * whenever a speaker route is selected (mode/route gates and
+     * de-duplication live in speaker_rotation.c).
+     */
+    if (snd_device == SND_DEVICE_OUT_SPEAKER ||
+        snd_device == SND_DEVICE_OUT_SPEAKER_SAFE)
+        platform_apply_speaker_rotation(adev);
     ALOGV("%s: exit: snd_device(%s)", __func__, device_table[snd_device]);
     return snd_device;
 }
@@ -12163,6 +12171,21 @@ int platform_set_swap_channels(struct audio_device *adev, bool swap_channels)
     }
 
     return 0;
+}
+
+/* Lenovo four-speaker CH_BAL rotation: thin platform wrappers around
+ * hal/audio_extn/speaker_rotation.c.  Kept separate from
+ * platform_set_swap_channels() above so the standard "rotation" /
+ * "Swap channel" semantics are unchanged.
+ */
+int platform_set_speaker_rotation(struct audio_device *adev, int gsensor_degree)
+{
+    return speaker_rotation_set_gsensor(adev, gsensor_degree);
+}
+
+int platform_apply_speaker_rotation(struct audio_device *adev)
+{
+    return speaker_rotation_apply(adev);
 }
 
 static struct amp_db_and_gain_table tbl_mapping[MAX_VOLUME_CAL_STEPS];

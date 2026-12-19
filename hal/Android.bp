@@ -35,6 +35,7 @@ target_board_platform_cc_library_shared {
         "audio_extn/fm.c",
         "audio_extn/keep_alive.c",
         "audio_extn/source_track.c",
+        "audio_extn/speaker_rotation.c",
         "audio_extn/usb.c",
         "audio_extn/utils.c",
         "msm8974/hw_info.c",
