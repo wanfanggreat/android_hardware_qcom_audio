@@ -74,6 +74,118 @@ static bool gsensor_degree_valid = false;
 /* Last cirrus degree successfully written to all four CH_BAL controls. */
 static int last_written_degree = -1;
 
+/* Async calibration worker entry point (defined below); kicked from
+ * platform_init and lazily from the rotation-apply paths once the DSP
+ * gate passes.  Never blocks the caller. */
+static void speaker_rotation_calib_kick(struct audio_device *adev);
+
+/*
+ * DSP-protection-firmware gate (problem 2).
+ *
+ * CH_BAL and the CAL_* coefficients only have an effect while the
+ * protection firmware actually runs on DSP1.  In the current LOS24
+ * configuration the speaker paths use PCM Source=ASP (DSP1 never powers
+ * up), so writing them is futile and the old code spammed ALOGE for the
+ * missing controls on every event.
+ *
+ * Criterion, chosen for an unambiguous static kernel interface:
+ * the cs35l41 driver exposes "SPKn DSP Booted" (cs35l41_halo_booted_get,
+ * value 0/1) on every amplifier.  CSPL_STATE was deliberately not also
+ * required: it is a 4-byte DSP1X coefficient whose exact control-name
+ * spelling follows the same protection/Protection variants as CH_BAL
+ * and which is only meaningful once the firmware is already running.
+ * CH_BAL requires all four amps booted (preserving the existing
+ * all-or-nothing atomicity); calibration is gated per speaker.
+ */
+static bool spk_dsp_booted(struct mixer *mixer, int spk)
+{
+    char name[32];
+    struct mixer_ctl *ctl;
+
+    if (!mixer)
+        return false;
+    snprintf(name, sizeof(name), "SPK%d DSP Booted", spk);
+    ctl = mixer_get_ctl_by_name(mixer, name);
+    return ctl && mixer_ctl_get_value(ctl, 0) == 1;
+}
+
+static bool cirrus_all_dsp_booted(struct mixer *mixer)
+{
+    int spk;
+
+    for (spk = 1; spk <= SPEAKER_ROTATION_NUM_SPK; spk++) {
+        if (!spk_dsp_booted(mixer, spk))
+            return false;
+    }
+    return true;
+}
+
+/* Rate-limited deferred-apply logging: at most one line per deferred
+ * condition until it clears, no matter how often routing events fire
+ * while the DSP stays down (ASP) or the controls stay unresolved. */
+static pthread_mutex_t dsp_gate_log_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool dsp_not_booted_logged = false;
+static bool ch_bal_miss_logged = false;
+
+static void log_dsp_not_booted_once(const char *what)
+{
+    bool already;
+
+    pthread_mutex_lock(&dsp_gate_log_lock);
+    already = dsp_not_booted_logged;
+    dsp_not_booted_logged = true;
+    pthread_mutex_unlock(&dsp_gate_log_lock);
+    if (!already)
+        ALOGI("%s: CS35L41 DSP protection firmware not running "
+              "(SPKn DSP Booted != 1; ASP passthrough?): silently "
+              "skipping %s", __func__, what);
+}
+
+static void note_dsp_gate_passed(void)
+{
+    pthread_mutex_lock(&dsp_gate_log_lock);
+    dsp_not_booted_logged = false;
+    pthread_mutex_unlock(&dsp_gate_log_lock);
+}
+
+static void log_ch_bal_miss_once(int degree)
+{
+    bool already;
+
+    pthread_mutex_lock(&dsp_gate_log_lock);
+    already = ch_bal_miss_logged;
+    ch_bal_miss_logged = true;
+    pthread_mutex_unlock(&dsp_gate_log_lock);
+    if (!already)
+        ALOGW("%s: CH_BAL controls not resolved yet for degree %d; "
+              "deferring until the next route/start/rotation event",
+              __func__, degree);
+}
+
+static void note_ch_bal_written(void)
+{
+    pthread_mutex_lock(&dsp_gate_log_lock);
+    ch_bal_miss_logged = false;
+    pthread_mutex_unlock(&dsp_gate_log_lock);
+}
+
+/* CH_BAL lookup cache, guarded by ch_bal_lock.  Two parts:
+ *  - per-speaker resolved control names (learned spelling), reused on
+ *    any mixer handle so the six-spelling search runs only once;
+ *  - one privately held fresh mixer handle (snapshot taken after the
+ *    protection firmware created the CH_BAL controls, which the
+ *    adev->mixer snapshot from platform_init may predate).
+ * Invalidation (explicit): a name-cache entry is dropped when its name
+ * stops resolving; the handle cache is dropped (closed) on any write
+ * failure, on a control miss against the cached handle, or when the
+ * sound-card number changes.  The next apply event then re-resolves
+ * from scratch.  adev->mixer itself is never replaced here. */
+static pthread_mutex_t ch_bal_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct mixer *ch_bal_mixer = NULL;
+static int ch_bal_mixer_card = -1;
+static char ch_bal_hit_names[SPEAKER_ROTATION_NUM_SPK][64];
+static bool ch_bal_hit_valid[SPEAKER_ROTATION_NUM_SPK];
+
 /* Stock four_speakers_swap_channels(): gsensor angle -> cirrus degree
  * (+90deg offset, wrapping).  0xff ("no rotation") passes through.
  * Returns -1 for unexpected values.
@@ -161,16 +273,54 @@ static struct mixer_ctl *find_spk_ctl(struct mixer *mixer, int spk,
     return NULL;
 }
 
+/* Resolve "SPK{spk} <infix> CH_BAL" using the cached spelling first.
+ * Caller must hold ch_bal_lock. */
+static struct mixer_ctl *find_ch_bal_ctl(struct mixer *mixer, int spk)
+{
+    struct mixer_ctl *ctl = NULL;
+    char name[64];
+
+    if (ch_bal_hit_valid[spk - 1]) {
+        ctl = mixer_get_ctl_by_name(mixer, ch_bal_hit_names[spk - 1]);
+        if (ctl)
+            return ctl;
+        /* Cached spelling no longer resolves (e.g. firmware reload):
+         * forget it and fall through to the full search. */
+        ch_bal_hit_valid[spk - 1] = false;
+    }
+
+    ctl = find_spk_ctl(mixer, spk, "CH_BAL", name, sizeof(name));
+    if (ctl) {
+        snprintf(ch_bal_hit_names[spk - 1],
+                 sizeof(ch_bal_hit_names[spk - 1]), "%s", name);
+        ch_bal_hit_valid[spk - 1] = true;
+        ALOGI("%s: SPK%d CH_BAL control resolved as '%s'", __func__,
+              spk, name);
+    }
+    return ctl;
+}
+
+/* Drop the privately held fresh mixer handle and all cached spellings.
+ * Caller must hold ch_bal_lock. */
+static void ch_bal_cache_invalidate_locked(void)
+{
+    if (ch_bal_mixer)
+        mixer_close(ch_bal_mixer);
+    ch_bal_mixer = NULL;
+    ch_bal_mixer_card = -1;
+    memset(ch_bal_hit_valid, 0, sizeof(ch_bal_hit_valid));
+}
+
 /* Write the CH_BAL row for @degree to all four speakers on @mixer.
- * All four controls must resolve first; on any miss nothing is written.
- * Returns 0 on success, -ENOENT if a control is missing, -EIO on a
- * failed mixer write.
+ * All four controls must resolve first; on any miss nothing is written
+ * (all-or-nothing atomicity preserved).  Caller must hold ch_bal_lock.
+ * Returns 0 on success, -EINVAL for an unexpected degree, -ENOENT if a
+ * control is missing, -EIO on a failed mixer write.
  */
-static int write_ch_bal_row(struct mixer *mixer, int degree)
+static int write_ch_bal_on_mixer(struct mixer *mixer, int degree)
 {
     const unsigned char *row = ch_bal_row_for_degree(degree);
     struct mixer_ctl *ctls[SPEAKER_ROTATION_NUM_SPK];
-    char hit_names[SPEAKER_ROTATION_NUM_SPK][64];
     int spk;
 
     if (!row) {
@@ -178,24 +328,17 @@ static int write_ch_bal_row(struct mixer *mixer, int degree)
         return -EINVAL;
     }
 
-    for (spk = 0; spk < SPEAKER_ROTATION_NUM_SPK; spk++) {
-        ctls[spk] = find_spk_ctl(mixer, spk + 1, "CH_BAL",
-                                 hit_names[spk], sizeof(hit_names[spk]));
-        if (!ctls[spk]) {
-            ALOGE("%s: SPK%d CH_BAL control not found (tried %zu spellings), "
-                  "not writing any speaker for degree %d", __func__, spk + 1,
-                  sizeof(spk_ctl_infixes) / sizeof(spk_ctl_infixes[0]), degree);
+    for (spk = 1; spk <= SPEAKER_ROTATION_NUM_SPK; spk++) {
+        ctls[spk - 1] = find_ch_bal_ctl(mixer, spk);
+        if (!ctls[spk - 1])
             return -ENOENT;
-        }
-        ALOGI("%s: SPK%d CH_BAL control resolved as '%s'", __func__,
-              spk + 1, hit_names[spk]);
     }
 
-    for (spk = 0; spk < SPEAKER_ROTATION_NUM_SPK; spk++) {
-        unsigned char buf[4] = { row[spk], 0, 0, 0 };
+    for (spk = 1; spk <= SPEAKER_ROTATION_NUM_SPK; spk++) {
+        unsigned char buf[4] = { row[spk - 1], 0, 0, 0 };
 
-        if (mixer_ctl_set_array(ctls[spk], buf, 4) < 0) {
-            ALOGE("%s: failed to set CH_BAL on '%s'", __func__, hit_names[spk]);
+        if (mixer_ctl_set_array(ctls[spk - 1], buf, 4) < 0) {
+            ALOGE("%s: failed to set CH_BAL on SPK%d", __func__, spk);
             return -EIO;
         }
     }
@@ -203,42 +346,59 @@ static int write_ch_bal_row(struct mixer *mixer, int degree)
     return 0;
 }
 
-/* Stock cirrus_swap_rotate_degree_set(): write CH_BAL for @degree,
- * re-opening the mixer a few times if the controls are not visible yet
- * (they appear once wm_adsp parses the protection firmware).  A local
- * mixer handle is used for the retries; adev->mixer is never replaced.
+/* Stock cirrus_swap_rotate_degree_set(), without its blocking retry.
+ *
+ * Hot-path contract (callers are adev_set_parameters,
+ * platform_get_output_snd_device/select_devices and start_output_stream
+ * under adev->lock): zero sleep, zero retry waiting.  One resolution
+ * attempt on adev->mixer (or the cached fresh handle); on a control
+ * miss against adev->mixer, exactly one immediate fresh mixer_open()
+ * attempt with no delay.  Any failure abandons this apply: the caller
+ * keeps last_written_degree unchanged, so the next route/start/
+ * rotation event naturally retries.  Returns 0 on success, -ENODEV
+ * when the DSP gate fails (ASP: silently deferred), -ENOENT/-EIO for a
+ * deferred control/write failure, -EINVAL for a bad degree.
  */
 static int cirrus_swap_rotate_degree_set(struct audio_device *adev, int degree)
 {
+    struct mixer *mixer;
     int ret;
-    int retry;
 
-    ret = write_ch_bal_row(adev->mixer, degree);
-    if (ret == 0)
-        return 0;
-    if (ret != -ENOENT)
-        return ret;
-
-    for (retry = 0; retry < 3; retry++) {
-        struct mixer *mixer;
-
-        usleep(100 * 1000);
-        mixer = mixer_open(adev->snd_card);
-        if (!mixer) {
-            ALOGW("%s: mixer_open(%d) failed on retry %d", __func__,
-                  adev->snd_card, retry + 1);
-            continue;
-        }
-        ret = write_ch_bal_row(mixer, degree);
-        mixer_close(mixer);
-        if (ret == 0)
-            return 0;
-        if (ret != -ENOENT)
-            return ret;
+    if (!adev->mixer || !cirrus_all_dsp_booted(adev->mixer)) {
+        log_dsp_not_booted_once("CH_BAL rotation coefficients");
+        return -ENODEV;
     }
+    note_dsp_gate_passed();
 
-    ALOGE("%s: fail to get the CH_BAL controls even with retry, degree %d",
-          __func__, degree);
+    pthread_mutex_lock(&ch_bal_lock);
+    mixer = (ch_bal_mixer && ch_bal_mixer_card == adev->snd_card) ?
+            ch_bal_mixer : adev->mixer;
+    ret = write_ch_bal_on_mixer(mixer, degree);
+    if (ret == -ENOENT && mixer == adev->mixer) {
+        struct mixer *fresh = mixer_open(adev->snd_card);
+
+        if (fresh) {
+            ch_bal_mixer = fresh;
+            ch_bal_mixer_card = adev->snd_card;
+            memset(ch_bal_hit_valid, 0, sizeof(ch_bal_hit_valid));
+            ret = write_ch_bal_on_mixer(fresh, degree);
+            if (ret != 0)
+                ch_bal_cache_invalidate_locked();
+        } else {
+            ALOGW("%s: mixer_open(%d) failed, deferring CH_BAL "
+                  "degree %d to the next event", __func__,
+                  adev->snd_card, degree);
+        }
+    } else if (ret == -ENOENT || ret == -EIO) {
+        ch_bal_cache_invalidate_locked();
+    }
+    pthread_mutex_unlock(&ch_bal_lock);
+
+    if (ret == 0)
+        note_ch_bal_written();
+    else if (ret == -ENOENT)
+        log_ch_bal_miss_once(degree);
+
     return ret;
 }
 
@@ -353,13 +513,29 @@ static int speaker_rotation_apply_internal(struct audio_device *adev, bool force
     pthread_mutex_unlock(&rotation_lock);
 
     ret = cirrus_swap_rotate_degree_set(adev, degree);
-
-    pthread_mutex_lock(&rotation_lock);
-    if (ret == 0)
+    if (ret == 0) {
+        pthread_mutex_lock(&rotation_lock);
         last_written_degree = degree;
-    pthread_mutex_unlock(&rotation_lock);
+        pthread_mutex_unlock(&rotation_lock);
+        /* DSP protection firmware is running: lazily kick the async
+         * calibration worker in case its earlier run timed out before
+         * the DSP came up.  Non-blocking, no-op if done/running. */
+        speaker_rotation_calib_kick(adev);
+        return 0;
+    }
 
-    return ret;
+    if (ret == -ENOENT || ret == -EIO) {
+        /* Gate passed (DSP up) but the coefficients could not be
+         * applied this time.  last_written_degree deliberately stays
+         * unchanged so the next route/start/rotation event retries;
+         * the caller is not failed for a deferred mixer write. */
+        speaker_rotation_calib_kick(adev);
+        return 0;
+    }
+
+    /* -ENODEV: DSP gate failed (ASP passthrough).  Silently defer; a
+     * later event after a DSP boot applies the cached degree. */
+    return 0;
 }
 
 int speaker_rotation_set_gsensor(struct audio_device *adev, int gsensor_degree)
@@ -410,14 +586,29 @@ int speaker_rotation_apply(struct audio_device *adev)
  * Byte swapping matches stock: the persist integers are stored as
  * host-order values while the DSP coefficients are big-endian.
  *
- * Per-speaker gates mirror stock: the speaker is skipped when its
- * "SPK{n} DSP1 Firmware" control does not exist (driver/firmware not
- * loaded -- nothing to calibrate yet).  Unlike stock, all four CAL_*
- * controls are resolved before anything is written and a missing one
- * is retried (stock only retried CAL_R and dereferenced the others
- * unchecked).  Missing/invalid persist data is logged with ALOGE and
- * that speaker is skipped: no data is ever fabricated, no recalibration
- * is triggered and nothing is written back to persist.
+ * Execution model (problem 3): the stock code ran synchronously inside
+ * platform_init with a 10x100ms fresh-mixer retry per speaker, blocking
+ * HAL initialisation for up to ~4s.  Here all file reads and mixer
+ * writes run on a detached background thread started from
+ * platform_init; the calling thread never waits.  The stock
+ * 10x100ms retry budget is preserved, but only inside that worker.
+ * If the worker times out because the DSP is not up yet (or the CAL_*
+ * controls have not appeared), the speaker stays pending and the next
+ * DSP-ready apply event (route/start/rotation) lazily kicks the worker
+ * again.  Per-speaker DSP gating uses the same "SPKn DSP Booted"
+ * criterion as CH_BAL (see spk_dsp_booted()), applied to that speaker
+ * only, since calibration coefficients are per-amplifier.
+ *
+ * Per-speaker state: PENDING -> DONE (written) or GAVE_UP (persist
+ * data missing/invalid, or an unrecoverable write error: re-reading
+ * the same unchanging persist files cannot succeed, so those speakers
+ * are not retried until HAL restart, exactly as stock read them once
+ * at init).  Missing/invalid persist data is logged with ALOGE and
+ * that speaker is skipped: no data is ever fabricated, no
+ * recalibration is triggered and nothing is written back to persist.
+ * All four CAL_* controls are resolved before anything is written for
+ * a speaker (stock only retried CAL_R and dereferenced the others
+ * unchecked).
  *
  * Deliberately NOT restored here: the smartpa_cal calibration thread
  * (libcirrusspkrprot, /dev/msm_cirrus_playback) and the
@@ -429,14 +620,14 @@ int speaker_rotation_apply(struct audio_device *adev)
  * unrelated calibration thread.  See audio_extn.c spkr_prot_feature_init().
  */
 
-#define CALIB_RETRY_COUNT 10
-#define CALIB_RETRY_DELAY_US (100 * 1000)
-
 /* Stock audio_extn_read_from_file(): file must be 1..32 bytes (32-bit
  * stock: 0 < len < 0x21; 64-bit stock: (len - 1) < 0x20), parsed with
  * strtol(buf, &end, 0); no trailing characters allowed (a trailing
  * newline therefore fails, exactly as on stock: the stock writer emits
- * sprintf() text with no newline), errno must be zero.
+ * sprintf() text with no newline), errno must be zero.  Values outside
+ * the int32 range are rejected: the stock primary runtime is 32-bit,
+ * whose strtol() range-fails such input, and truncating it on LP64
+ * would fabricate a different coefficient.
  */
 static int read_calibration_file(const char *path, uint32_t *out)
 {
@@ -513,9 +704,9 @@ static int write_calibration_value(struct mixer_ctl *ctl, const char *ctl_name,
 }
 
 /* Program CAL_R/CAL_STATUS/CAL_CHECKSUM/CAL_AMBIENT for one speaker on
- * the given mixer handle.  Returns 0 on success, -ENOENT when a control
- * is missing (caller may retry with a fresh mixer), -EIO on write error.
- */
+ * the given mixer handle.  All four controls are resolved before any
+ * write.  Returns 0 on success, -ENOENT when a control is missing
+ * (caller may retry), -EIO on write error. */
 static int write_speaker_calibration(struct mixer *mixer, int spk,
                                      uint32_t cal_r, uint32_t ambient)
 {
@@ -556,26 +747,58 @@ static int write_speaker_calibration(struct mixer *mixer, int spk,
     return 0;
 }
 
-int speaker_rotation_calib_init(struct audio_device *adev)
+/* Background calibration worker.  The stock polling budget (10 tries,
+ * 100ms apart, fresh mixer each try) is retained here, off every
+ * caller thread.  Only the sound-card number is passed in (by value on
+ * the heap): the worker never dereferences adev, so HAL teardown
+ * racing the worker cannot dangle. */
+#define CALIB_POLL_ATTEMPTS 10
+#define CALIB_POLL_DELAY_US (100 * 1000)
+
+enum calib_spk_state {
+    CALIB_PENDING = 0,
+    CALIB_DONE,
+    CALIB_GAVE_UP,
+};
+
+static pthread_mutex_t calib_lock = PTHREAD_MUTEX_INITIALIZER;
+static int calib_spk_state[SPEAKER_ROTATION_NUM_SPK];
+static bool calib_thread_running = false;
+
+struct calib_thread_arg {
+    int snd_card;
+};
+
+static void calib_set_spk_state(int spk, int state)
 {
+    pthread_mutex_lock(&calib_lock);
+    calib_spk_state[spk - 1] = state;
+    pthread_mutex_unlock(&calib_lock);
+}
+
+static void *speaker_calib_thread(void *arg)
+{
+    struct calib_thread_arg *targ = (struct calib_thread_arg *)arg;
+    int snd_card = targ->snd_card;
     int calibrated = 0;
     int spk;
 
+    free(targ);
+
     for (spk = 1; spk <= SPEAKER_ROTATION_NUM_SPK; spk++) {
-        char fw_ctl_name[32];
         char path[64];
         uint32_t cal_r = 0;
         uint32_t ambient = 0;
         int ret;
         int attempt;
         bool done = false;
+        bool gave_up = false;
 
-        snprintf(fw_ctl_name, sizeof(fw_ctl_name), "SPK%d DSP1 Firmware", spk);
-        if (!mixer_get_ctl_by_name(adev->mixer, fw_ctl_name)) {
-            ALOGI("%s: SPK%d: '%s' control not found, skipping calibration",
-                  __func__, spk, fw_ctl_name);
+        pthread_mutex_lock(&calib_lock);
+        ret = calib_spk_state[spk - 1];
+        pthread_mutex_unlock(&calib_lock);
+        if (ret != CALIB_PENDING)
             continue;
-        }
 
         snprintf(path, sizeof(path), "/mnt/vendor/persist/audio/spk_%d_cal_r",
                  spk);
@@ -583,6 +806,7 @@ int speaker_rotation_calib_init(struct audio_device *adev)
         if (ret < 0) {
             ALOGE("%s: SPK%d: no usable calibration data in %s, skipping "
                   "speaker (no recalibration triggered)", __func__, spk, path);
+            calib_set_spk_state(spk, CALIB_GAVE_UP);
             continue;
         }
 
@@ -592,55 +816,150 @@ int speaker_rotation_calib_init(struct audio_device *adev)
         if (ret < 0) {
             ALOGE("%s: SPK%d: no usable ambient data in %s, skipping speaker",
                   __func__, spk, path);
+            calib_set_spk_state(spk, CALIB_GAVE_UP);
             continue;
         }
 
         if (cal_r == 0xffffffffu) {
             /* cal_r + 1 (the CAL_CHECKSUM input) would wrap; stock
-             * treats the carry case as a load failure. */
+             * aborts via UBSan here.  Skip the speaker instead, before
+             * writing anything (no fabricated coefficients). */
             ALOGE("%s: SPK%d: cal_r 0xffffffff is invalid, skipping speaker",
                   __func__, spk);
+            calib_set_spk_state(spk, CALIB_GAVE_UP);
             continue;
         }
 
-        for (attempt = 0; attempt < CALIB_RETRY_COUNT && !done; attempt++) {
-            struct mixer *mixer = adev->mixer;
-            bool local_mixer = false;
+        for (attempt = 0; attempt < CALIB_POLL_ATTEMPTS && !done &&
+             !gave_up; attempt++) {
+            char fw_ctl_name[32];
+            struct mixer *mixer;
+            bool last_attempt = attempt == CALIB_POLL_ATTEMPTS - 1;
 
-            if (attempt > 0) {
-                usleep(CALIB_RETRY_DELAY_US);
-                mixer = mixer_open(adev->snd_card);
-                if (!mixer) {
-                    ALOGW("%s: SPK%d: mixer_open(%d) failed, retry %d",
-                          __func__, spk, adev->snd_card, attempt);
-                    continue;
-                }
-                local_mixer = true;
+            mixer = mixer_open(snd_card);
+            if (!mixer) {
+                ALOGW("%s: SPK%d: mixer_open(%d) failed, attempt %d",
+                      __func__, spk, snd_card, attempt + 1);
+                if (!last_attempt)
+                    usleep(CALIB_POLL_DELAY_US);
+                continue;
+            }
+
+            /* Per-speaker stock gate (DSP1 Firmware control present),
+             * then the problem-2 DSP-Booted gate for this speaker.
+             * Either failing just means "not ready yet": poll again
+             * inside this bounded budget, silently (ASP is expected to
+             * stay not-ready and must not spam). */
+            snprintf(fw_ctl_name, sizeof(fw_ctl_name),
+                     "SPK%d DSP1 Firmware", spk);
+            if (!mixer_get_ctl_by_name(mixer, fw_ctl_name) ||
+                !spk_dsp_booted(mixer, spk)) {
+                mixer_close(mixer);
+                if (!last_attempt)
+                    usleep(CALIB_POLL_DELAY_US);
+                continue;
             }
 
             ret = write_speaker_calibration(mixer, spk, cal_r, ambient);
-            if (local_mixer)
-                mixer_close(mixer);
+            mixer_close(mixer);
 
             if (ret == 0) {
                 done = true;
             } else if (ret != -ENOENT) {
-                break;
+                gave_up = true;
+            } else if (!last_attempt) {
+                usleep(CALIB_POLL_DELAY_US);
             }
         }
 
-        if (!done) {
+        if (done) {
+            calib_set_spk_state(spk, CALIB_DONE);
+            calibrated++;
+            ALOGI("%s: SPK%d calibration loaded (ambient %u)", __func__, spk,
+                  ambient);
+        } else if (gave_up) {
             ALOGE("%s: SPK%d: failed to load speaker calibration (ret %d)",
                   __func__, spk, ret);
-            continue;
+            calib_set_spk_state(spk, CALIB_GAVE_UP);
         }
-
-        calibrated++;
-        ALOGI("%s: SPK%d calibration loaded (ambient %u)", __func__, spk,
-              ambient);
+        /* Otherwise the speaker stays PENDING: the DSP or its CAL_*
+         * controls were not ready within this run's budget.  A later
+         * DSP-ready apply event lazily kicks a new worker run. */
     }
 
-    ALOGI("%s: Cirrus speaker calibration loaded for %d/%d speakers",
-          __func__, calibrated, SPEAKER_ROTATION_NUM_SPK);
-    return calibrated;
+    {
+        int pending_mask = 0;
+        int i;
+
+        pthread_mutex_lock(&calib_lock);
+        calib_thread_running = false;
+        for (i = 0; i < SPEAKER_ROTATION_NUM_SPK; i++) {
+            if (calib_spk_state[i] == CALIB_PENDING)
+                pending_mask |= 1 << i;
+        }
+        pthread_mutex_unlock(&calib_lock);
+
+        ALOGI("%s: calibration worker finished: %d speaker(s) calibrated "
+              "this run, still pending mask 0x%x", __func__, calibrated,
+              pending_mask);
+    }
+    return NULL;
+}
+
+/* Start the calibration worker if any speaker is still pending and no
+ * worker is running.  Normal return is immediate: callers (platform_
+ * init, route/start/rotation applies) never wait for calibration. */
+static void speaker_rotation_calib_kick(struct audio_device *adev)
+{
+    struct calib_thread_arg *arg;
+    pthread_t thread;
+    bool need = false;
+    int i;
+
+    pthread_mutex_lock(&calib_lock);
+    if (!calib_thread_running) {
+        for (i = 0; i < SPEAKER_ROTATION_NUM_SPK; i++) {
+            if (calib_spk_state[i] == CALIB_PENDING)
+                need = true;
+        }
+        if (need)
+            calib_thread_running = true;
+    }
+    pthread_mutex_unlock(&calib_lock);
+
+    if (!need)
+        return;
+
+    arg = malloc(sizeof(*arg));
+    if (!arg) {
+        pthread_mutex_lock(&calib_lock);
+        calib_thread_running = false;
+        pthread_mutex_unlock(&calib_lock);
+        ALOGW("%s: calibration worker allocation failed, will retry on "
+              "the next kick", __func__);
+        return;
+    }
+    arg->snd_card = adev->snd_card;
+
+    if (pthread_create(&thread, NULL, speaker_calib_thread, arg) != 0) {
+        free(arg);
+        pthread_mutex_lock(&calib_lock);
+        calib_thread_running = false;
+        pthread_mutex_unlock(&calib_lock);
+        ALOGW("%s: calibration worker creation failed, will retry on "
+              "the next kick", __func__);
+        return;
+    }
+    pthread_detach(thread);
+}
+
+int speaker_rotation_calib_init(struct audio_device *adev)
+{
+    /* Asynchronous equivalent of the stock synchronous
+     * audio_extn_spkr_prot_calib_init() call from platform_init:
+     * trigger the background worker and return immediately.  Returns
+     * 0 always (worker started, already running, or nothing pending);
+     * per-speaker outcomes are logged by the worker. */
+    speaker_rotation_calib_kick(adev);
+    return 0;
 }

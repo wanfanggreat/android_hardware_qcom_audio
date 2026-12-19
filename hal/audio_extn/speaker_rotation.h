@@ -52,17 +52,23 @@ int speaker_rotation_set_gsensor(struct audio_device *adev, int gsensor_degree);
 
 /* Re-apply the cached degree.  Callers invoke this when a speaker route
  * is (re)established or a playback stream (re)starts, mirroring the
- * stock re-apply in platform_get_output_snd_device().  Always rewrites
- * the CH_BAL coefficients when the route/mode gates pass.
+ * stock re-apply in platform_get_output_snd_device().  Rewrites the
+ * CH_BAL coefficients when the route/mode gates pass and all four
+ * "SPKn DSP Booted" controls report the protection firmware running;
+ * otherwise silently defers to the next event (no sleep, no retry
+ * waiting on this hot path).  Returns 0.
  */
 int speaker_rotation_apply(struct audio_device *adev);
 
-/* Stock audio_extn_spkr_prot_calib_init() equivalent: read the factory
- * calibration values from /mnt/vendor/persist/audio/spk_{1..4}_cal_r and
- * spk_{1..4}_ambient and write CAL_R/CAL_STATUS/CAL_CHECKSUM/CAL_AMBIENT
- * to the four CS35L41 DSP protection controls.  Missing/invalid data is
- * logged and skipped per speaker; never fatal, never generates data.
- * Returns the number of speakers successfully calibrated (0..4).
+/* Stock audio_extn_spkr_prot_calib_init() equivalent, asynchronous:
+ * starts a background worker that reads the factory calibration values
+ * from /mnt/vendor/persist/audio/spk_{1..4}_cal_r and spk_{1..4}_ambient
+ * and writes CAL_R/CAL_STATUS/CAL_CHECKSUM/CAL_AMBIENT to the four
+ * CS35L41 DSP protection controls (per speaker, only while that
+ * speaker's "SPKn DSP Booted" is 1).  The caller never waits.
+ * Missing/invalid data is logged and skipped per speaker; never fatal,
+ * never generates data.  Returns 0 (worker started, already running,
+ * or nothing pending); outcomes are logged by the worker.
  */
 int speaker_rotation_calib_init(struct audio_device *adev);
 
