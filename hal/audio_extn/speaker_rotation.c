@@ -80,7 +80,7 @@ static int last_written_degree = -1;
 static void speaker_rotation_calib_kick(struct audio_device *adev);
 
 /*
- * DSP-protection-firmware gate (problem 2).
+ * DSP-protection-firmware gate (problem 2), full DSP-path form.
  *
  * CH_BAL and the CAL_* coefficients only have an effect while the
  * protection firmware actually runs on DSP1.  In the current LOS24
@@ -88,14 +88,23 @@ static void speaker_rotation_calib_kick(struct audio_device *adev);
  * up), so writing them is futile and the old code spammed ALOGE for the
  * missing controls on every event.
  *
- * Criterion, chosen for an unambiguous static kernel interface:
- * the cs35l41 driver exposes "SPKn DSP Booted" (cs35l41_halo_booted_get,
- * value 0/1) on every amplifier.  CSPL_STATE was deliberately not also
- * required: it is a 4-byte DSP1X coefficient whose exact control-name
- * spelling follows the same protection/Protection variants as CH_BAL
- * and which is only meaningful once the firmware is already running.
- * CH_BAL requires all four amps booted (preserving the existing
- * all-or-nothing atomicity); calibration is gated per speaker.
+ * Criterion: all three per-speaker conditions, read on the given mixer
+ * handle:
+ *   "SPKn PCM Source"    == "DSP"        (enum string; not "ASP")
+ *   "SPKn DSP Booted"    == 1            (cs35l41_halo_booted_get, 0/1)
+ *   "SPKn DSP1 Firmware" == "protection" (enum string)
+ * CSPL_STATE is still deliberately not required: it is a 4-byte DSP1X
+ * coefficient only meaningful once the firmware is already running.
+ * These three are static kernel controls (not created by parsing the
+ * firmware), so the adev->mixer snapshot is sufficient for the CH_BAL
+ * gate; the calibration worker additionally re-checks on its own fresh
+ * mixer handle before every write.  A missing control or a failed read
+ * counts as "not satisfied", never as an error worth retrying here.
+ * CH_BAL requires all three conditions on all four amps (preserving
+ * the existing all-or-nothing atomicity); calibration is gated per
+ * speaker.  Gate failure on a hot path only defers to the next
+ * route/start/rotation event: cached degree and last_written_degree
+ * stay untouched, and no sleep or retry waiting is added anywhere.
  */
 static bool spk_dsp_booted(struct mixer *mixer, int spk)
 {
@@ -109,12 +118,52 @@ static bool spk_dsp_booted(struct mixer *mixer, int spk)
     return ctl && mixer_ctl_get_value(ctl, 0) == 1;
 }
 
-static bool cirrus_all_dsp_booted(struct mixer *mixer)
+/* Read the currently selected enum item of "SPK{spk} <suffix>" and
+ * string-compare it with @expected.  Uses the tree's existing tinyalsa
+ * pattern (mixer_ctl_get_value() for the selected id plus
+ * mixer_ctl_get_enum_string(), as in platform_get_mixer_control() and
+ * usb_mixer_print_enum()), with an explicit range check against
+ * mixer_ctl_get_num_enums().  Missing control, out-of-range id or a
+ * NULL enum string all read as "not satisfied" (return false). */
+static bool spk_ctl_enum_is(struct mixer *mixer, int spk,
+                            const char *ctl_suffix, const char *expected)
+{
+    char name[48];
+    struct mixer_ctl *ctl;
+    const char *selected;
+    int id;
+
+    if (!mixer || !ctl_suffix || !expected)
+        return false;
+    snprintf(name, sizeof(name), "SPK%d %s", spk, ctl_suffix);
+    ctl = mixer_get_ctl_by_name(mixer, name);
+    if (!ctl)
+        return false;
+    id = mixer_ctl_get_value(ctl, 0);
+    if (id < 0 || (unsigned int)id >= mixer_ctl_get_num_enums(ctl))
+        return false;
+    selected = mixer_ctl_get_enum_string(ctl, id);
+    return selected && strcmp(selected, expected) == 0;
+}
+
+/* Full DSP-path readiness for one speaker: DSP PCM source selected,
+ * protection firmware booted, and that firmware selected on DSP1.
+ * Short-circuits in the listed order so the common ASP case costs a
+ * single failed enum comparison. */
+static bool spk_dsp_path_ready(struct mixer *mixer, int spk)
+{
+    return spk_ctl_enum_is(mixer, spk, "PCM Source", "DSP") &&
+           spk_dsp_booted(mixer, spk) &&
+           spk_ctl_enum_is(mixer, spk, "DSP1 Firmware", "protection");
+}
+
+/* All-four readiness for the CH_BAL all-or-nothing write. */
+static bool cirrus_all_dsp_path_ready(struct mixer *mixer)
 {
     int spk;
 
     for (spk = 1; spk <= SPEAKER_ROTATION_NUM_SPK; spk++) {
-        if (!spk_dsp_booted(mixer, spk))
+        if (!spk_dsp_path_ready(mixer, spk))
             return false;
     }
     return true;
@@ -124,29 +173,30 @@ static bool cirrus_all_dsp_booted(struct mixer *mixer)
  * condition until it clears, no matter how often routing events fire
  * while the DSP stays down (ASP) or the controls stay unresolved. */
 static pthread_mutex_t dsp_gate_log_lock = PTHREAD_MUTEX_INITIALIZER;
-static bool dsp_not_booted_logged = false;
+static bool dsp_path_not_ready_logged = false;
 static bool ch_bal_miss_logged = false;
 static bool ch_bal_write_failed_logged = false;
 static bool ch_bal_mixer_open_failed_logged = false;
 
-static void log_dsp_not_booted_once(const char *what)
+static void log_dsp_path_not_ready_once(const char *what)
 {
     bool already;
 
     pthread_mutex_lock(&dsp_gate_log_lock);
-    already = dsp_not_booted_logged;
-    dsp_not_booted_logged = true;
+    already = dsp_path_not_ready_logged;
+    dsp_path_not_ready_logged = true;
     pthread_mutex_unlock(&dsp_gate_log_lock);
     if (!already)
-        ALOGI("%s: CS35L41 DSP protection firmware not running "
-              "(SPKn DSP Booted != 1; ASP passthrough?): silently "
+        ALOGI("%s: CS35L41 DSP protection path not ready (need SPKn PCM "
+              "Source=DSP, SPKn DSP Booted=1 and SPKn DSP1 "
+              "Firmware=protection; ASP passthrough?): silently "
               "skipping %s", __func__, what);
 }
 
 static void note_dsp_gate_passed(void)
 {
     pthread_mutex_lock(&dsp_gate_log_lock);
-    dsp_not_booted_logged = false;
+    dsp_path_not_ready_logged = false;
     pthread_mutex_unlock(&dsp_gate_log_lock);
 }
 
@@ -386,16 +436,17 @@ static int write_ch_bal_on_mixer(struct mixer *mixer, int degree)
  * attempt with no delay.  Any failure abandons this apply: the caller
  * keeps last_written_degree unchanged, so the next route/start/
  * rotation event naturally retries.  Returns 0 on success, -ENODEV
- * when the DSP gate fails (ASP: silently deferred), -ENOENT/-EIO for a
- * deferred control/write failure, -EINVAL for a bad degree.
+ * when the full DSP-path gate fails on any speaker (ASP or firmware
+ * not selected: silently deferred, cached degree retained), -ENOENT/
+ * -EIO for a deferred control/write failure, -EINVAL for a bad degree.
  */
 static int cirrus_swap_rotate_degree_set(struct audio_device *adev, int degree)
 {
     struct mixer *mixer;
     int ret;
 
-    if (!adev->mixer || !cirrus_all_dsp_booted(adev->mixer)) {
-        log_dsp_not_booted_once("CH_BAL rotation coefficients");
+    if (!adev->mixer || !cirrus_all_dsp_path_ready(adev->mixer)) {
+        log_dsp_path_not_ready_once("CH_BAL rotation coefficients");
         return -ENODEV;
     }
     note_dsp_gate_passed();
@@ -555,9 +606,9 @@ static int speaker_rotation_apply_internal(struct audio_device *adev, bool force
         pthread_mutex_lock(&rotation_lock);
         last_written_degree = degree;
         pthread_mutex_unlock(&rotation_lock);
-        /* DSP protection firmware is running: lazily kick the async
-         * calibration worker in case its earlier run timed out before
-         * the DSP came up.  Non-blocking, no-op if done/running. */
+        /* Full DSP path is ready: lazily kick the async calibration
+         * worker in case its earlier run exited before the path came
+         * up.  Non-blocking, no-op if done/running. */
         speaker_rotation_calib_kick(adev);
         return 0;
     }
@@ -571,8 +622,10 @@ static int speaker_rotation_apply_internal(struct audio_device *adev, bool force
         return 0;
     }
 
-    /* -ENODEV: DSP gate failed (ASP passthrough).  Silently defer; a
-     * later event after a DSP boot applies the cached degree. */
+    /* -ENODEV: full DSP-path gate failed (ASP passthrough or the
+     * protection firmware not selected/booted).  Silently defer; a
+     * later event once the path is ready applies the cached degree
+     * (cached degree and last_written_degree are both retained). */
     return 0;
 }
 
@@ -628,14 +681,22 @@ int speaker_rotation_apply(struct audio_device *adev)
  * platform_init with a 10x100ms fresh-mixer retry per speaker, blocking
  * HAL initialisation for up to ~4s.  Here all file reads and mixer
  * writes run on a detached background thread started from
- * platform_init; the calling thread never waits.  The stock
- * 10x100ms retry budget is preserved, but only inside that worker.
- * If the worker times out because the DSP is not up yet (or the CAL_*
- * controls have not appeared), the speaker stays pending and the next
- * DSP-ready apply event (route/start/rotation) lazily kicks the worker
- * again.  Per-speaker DSP gating uses the same "SPKn DSP Booted"
- * criterion as CH_BAL (see spk_dsp_booted()), applied to that speaker
- * only, since calibration coefficients are per-amplifier.
+ * platform_init; the calling thread never waits.  Per-speaker DSP
+ * gating uses the same full DSP-path criterion as CH_BAL (see
+ * spk_dsp_path_ready(): PCM Source=DSP, DSP Booted=1, DSP1
+ * Firmware=protection), applied to that speaker only, since
+ * calibration coefficients are per-amplifier.  The worker's first act
+ * for a pending speaker is a single gate check on a fresh mixer: if
+ * the path is not ready (ASP passthrough etc.) the speaker is put back
+ * to PENDING and this run exits for that speaker immediately - no
+ * sleep, no polling loop, no file reads.  Only after the gate passes
+ * is the stock 10x100ms budget used, inside the worker, for the
+ * remaining transient races (fresh mixer_open / CAL_* controls not
+ * yet created by a just-booted firmware).  A later DSP-ready event
+ * (route/start/rotation apply, see speaker_rotation_apply_internal())
+ * lazily kicks the worker again for the still-pending speakers; there
+ * is no resident polling thread, no unbounded retry and no periodic
+ * timer anywhere.
  *
  * Per-speaker state: PENDING -> DONE (written) or GAVE_UP (persist
  * data missing/invalid, or an unrecoverable write error: re-reading
@@ -838,6 +899,33 @@ static void *speaker_calib_thread(void *arg)
         if (ret != CALIB_PENDING)
             continue;
 
+        /* Gate-first check: a single full-DSP-path check for this
+         * speaker on a fresh mixer, before any file read or write
+         * attempt.  If the path is not ready (ASP passthrough, DSP not
+         * booted, or protection firmware not selected) the speaker
+         * goes back to CALIB_PENDING and this run exits for it right
+         * here: no sleep, no polling loop.  A later DSP-ready event
+         * kicks a new worker run. */
+        {
+            struct mixer *gate_mixer = mixer_open(snd_card);
+
+            if (!gate_mixer) {
+                ALOGW("%s: SPK%d: mixer_open(%d) failed at DSP gate "
+                      "check; speaker stays pending", __func__, spk,
+                      snd_card);
+                calib_set_spk_state(spk, CALIB_PENDING);
+                continue;
+            }
+            if (!spk_dsp_path_ready(gate_mixer, spk)) {
+                mixer_close(gate_mixer);
+                log_dsp_path_not_ready_once("speaker calibration");
+                calib_set_spk_state(spk, CALIB_PENDING);
+                continue;
+            }
+            mixer_close(gate_mixer);
+            note_dsp_gate_passed();
+        }
+
         snprintf(path, sizeof(path), "/mnt/vendor/persist/audio/spk_%d_cal_r",
                  spk);
         ret = read_calibration_file(path, &cal_r);
@@ -868,9 +956,11 @@ static void *speaker_calib_thread(void *arg)
             continue;
         }
 
+        /* Bounded stock budget, retained only after the gate passed
+         * above: it covers a fresh mixer_open transient and CAL_*
+         * controls still being created by a just-booted firmware. */
         for (attempt = 0; attempt < CALIB_POLL_ATTEMPTS && !done &&
              !gave_up; attempt++) {
-            char fw_ctl_name[32];
             struct mixer *mixer;
             bool last_attempt = attempt == CALIB_POLL_ATTEMPTS - 1;
 
@@ -883,19 +973,15 @@ static void *speaker_calib_thread(void *arg)
                 continue;
             }
 
-            /* Per-speaker stock gate (DSP1 Firmware control present),
-             * then the problem-2 DSP-Booted gate for this speaker.
-             * Either failing just means "not ready yet": poll again
-             * inside this bounded budget, silently (ASP is expected to
-             * stay not-ready and must not spam). */
-            snprintf(fw_ctl_name, sizeof(fw_ctl_name),
-                     "SPK%d DSP1 Firmware", spk);
-            if (!mixer_get_ctl_by_name(mixer, fw_ctl_name) ||
-                !spk_dsp_booted(mixer, spk)) {
+            /* Re-validate the full DSP path for this speaker on this
+             * attempt's fresh mixer before any write.  If the path
+             * collapsed mid-run (ASP reroute, firmware unload), abort
+             * this speaker immediately - no sleep, no further attempts
+             * this run; it stays CALIB_PENDING for the next kick. */
+            if (!spk_dsp_path_ready(mixer, spk)) {
                 mixer_close(mixer);
-                if (!last_attempt)
-                    usleep(CALIB_POLL_DELAY_US);
-                continue;
+                log_dsp_path_not_ready_once("speaker calibration");
+                break;
             }
 
             ret = write_speaker_calibration(mixer, spk, cal_r, ambient);
@@ -919,10 +1005,13 @@ static void *speaker_calib_thread(void *arg)
             ALOGE("%s: SPK%d: failed to load speaker calibration (ret %d)",
                   __func__, spk, ret);
             calib_set_spk_state(spk, CALIB_GAVE_UP);
+        } else {
+            /* PENDING -> PENDING: gate collapsed mid-run, or the CAL_*
+             * controls / a fresh mixer were not ready within this
+             * run's bounded budget.  Not a format error.  A later
+             * DSP-ready apply event lazily kicks a new worker run. */
+            calib_set_spk_state(spk, CALIB_PENDING);
         }
-        /* Otherwise the speaker stays PENDING: the DSP or its CAL_*
-         * controls were not ready within this run's budget.  A later
-         * DSP-ready apply event lazily kicks a new worker run. */
     }
 
     {
