@@ -79,6 +79,15 @@ static int last_written_degree = -1;
  * gate passes.  Never blocks the caller. */
 static void speaker_rotation_calib_kick(struct audio_device *adev);
 static void cirrus_stream_type_apply(struct audio_device *adev);
+/* Calibration-instance tracking (defined with the calibration state
+ * below): the boot-flip tracker fed by every existing gate read of
+ * "SPKn DSP Booted", the by-card worker kick, the DONE-invalidation
+ * checkpoint helper, and the raw CSPL_STATE coeff reader. */
+static void calib_kick_for_card(int snd_card);
+static void calib_note_booted(int spk, int booted);
+static int calib_invalidate_stale_done(struct audio_device *adev);
+static int spk_cspl_state_read(struct mixer *mixer, int spk, uint32_t *out);
+static bool dsp_path_is_active_dsp(void);
 
 /*
  * DSP-protection-firmware gate (problem 2), full DSP-path form.
@@ -107,16 +116,39 @@ static void cirrus_stream_type_apply(struct audio_device *adev);
  * route/start/rotation event: cached degree and last_written_degree
  * stay untouched, and no sleep or retry waiting is added anywhere.
  */
-static bool spk_dsp_booted(struct mixer *mixer, int spk)
+/* Raw "SPKn DSP Booted" read: 1/0 when the control resolves, -1
+ * when missing/out of range (unknown; never treated as a flip).
+ * Every successful read is also fed to calib_note_booted(), so the
+ * DONE-instance generation tracking piggybacks on the existing gate
+ * reads (CH_BAL, calibration worker, DSP test gate) with no new
+ * thread and no extra mixer traffic. */
+static int spk_dsp_booted_raw(struct mixer *mixer, int spk)
 {
     char name[32];
     struct mixer_ctl *ctl;
+    int value;
 
     if (!mixer)
-        return false;
+        return -1;
     snprintf(name, sizeof(name), "SPK%d DSP Booted", spk);
     ctl = mixer_get_ctl_by_name(mixer, name);
-    return ctl && mixer_ctl_get_value(ctl, 0) == 1;
+    if (!ctl)
+        return -1;
+    value = mixer_ctl_get_value(ctl, 0);
+    if (value == 1)
+        return 1;
+    if (value == 0)
+        return 0;
+    return -1;
+}
+
+static bool spk_dsp_booted(struct mixer *mixer, int spk)
+{
+    int booted = spk_dsp_booted_raw(mixer, spk);
+
+    if (booted >= 0)
+        calib_note_booted(spk, booted);
+    return booted == 1;
 }
 
 /* Read the currently selected enum item of "SPK{spk} <suffix>" and
@@ -147,6 +179,48 @@ static bool spk_ctl_enum_is(struct mixer *mixer, int spk,
     return selected && strcmp(selected, expected) == 0;
 }
 
+/* Selected enum id of "SPK{spk} <suffix>", or -1 when the control is
+ * missing or the id is out of range.  Used for the calibration DONE
+ * instance snapshot (firmware enumeration identity). */
+static int spk_ctl_enum_id(struct mixer *mixer, int spk,
+                           const char *ctl_suffix)
+{
+    char name[48];
+    struct mixer_ctl *ctl;
+    int id;
+
+    if (!mixer || !ctl_suffix)
+        return -1;
+    snprintf(name, sizeof(name), "SPK%d %s", spk, ctl_suffix);
+    ctl = mixer_get_ctl_by_name(mixer, name);
+    if (!ctl)
+        return -1;
+    id = mixer_ctl_get_value(ctl, 0);
+    if (id < 0 || (unsigned int)id >= mixer_ctl_get_num_enums(ctl))
+        return -1;
+    return id;
+}
+
+/* Single integer value of the static control "SPK{spk} <suffix>".
+ * Returns 0 on success (*out set), -ENOENT when missing.  Used for
+ * the kernel's read-only DSP status controls (DSP Firmware Index,
+ * CSPL Mailbox Status, Calibration Pushed). */
+static int spk_ctl_int_read(struct mixer *mixer, int spk,
+                            const char *ctl_suffix, int *out)
+{
+    char name[48];
+    struct mixer_ctl *ctl;
+
+    if (!mixer || !ctl_suffix || !out)
+        return -ENOENT;
+    snprintf(name, sizeof(name), "SPK%d %s", spk, ctl_suffix);
+    ctl = mixer_get_ctl_by_name(mixer, name);
+    if (!ctl)
+        return -ENOENT;
+    *out = mixer_ctl_get_value(ctl, 0);
+    return 0;
+}
+
 /* Full DSP-path readiness for one speaker: DSP PCM source selected,
  * protection firmware booted, and that firmware selected on DSP1.
  * Short-circuits in the listed order so the common ASP case costs a
@@ -168,6 +242,63 @@ static bool cirrus_all_dsp_path_ready(struct mixer *mixer)
             return false;
     }
     return true;
+}
+
+/*
+ * Requested/active speaker-path state machine.
+ *
+ * dsp_path_requested: cached once by speaker_rotation_init_dsp_path()
+ * (the ONLY property_get of persist.vendor.audio.path in this file,
+ * called from platform_init before mixer selection): "dsp" -> true,
+ * anything else (incl. unset/"asp") -> false.
+ * dsp_path_active_dsp: what platform_init ACTUALLY loaded -- set by
+ * platform.c after the mixer load outcome is known (DSP only when
+ * the DSP file resolved and loaded; ASP on every fallback).  It
+ * starts false (ASP) so any runtime query before/during init fails
+ * safe to the stock ASP behaviour.
+ *
+ * Runtime decisions (DSP test gate, CH_BAL ASP skip, calibration
+ * worker gate, stream-type apply) read ONLY dsp_path_active_dsp
+ * through the helpers below, never the property and never the
+ * requested flag, so a requested==DSP + fallback-loaded-ASP boot is
+ * indistinguishable at runtime from requested==ASP: zero change.
+ */
+static pthread_mutex_t dsp_path_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool dsp_path_requested = false;
+static bool dsp_path_active_dsp = false;
+static bool dsp_path_initialized = false;
+
+static bool dsp_path_is_active_dsp(void)
+{
+    bool active;
+
+    pthread_mutex_lock(&dsp_path_lock);
+    active = dsp_path_active_dsp;
+    pthread_mutex_unlock(&dsp_path_lock);
+    return active;
+}
+
+int speaker_rotation_dsp_path_requested(void)
+{
+    bool requested;
+
+    pthread_mutex_lock(&dsp_path_lock);
+    requested = dsp_path_initialized && dsp_path_requested;
+    pthread_mutex_unlock(&dsp_path_lock);
+    return requested ? 1 : 0;
+}
+
+void speaker_rotation_set_dsp_path_active(int active_dsp)
+{
+    pthread_mutex_lock(&dsp_path_lock);
+    dsp_path_active_dsp = active_dsp != 0;
+    pthread_mutex_unlock(&dsp_path_lock);
+}
+
+int speaker_rotation_dsp_path_active(struct audio_device *adev)
+{
+    (void)adev; /* single HAL-global path state; see header */
+    return dsp_path_is_active_dsp() ? 1 : 0;
 }
 
 /* Rate-limited deferred-apply logging: at most one line per deferred
@@ -446,6 +577,14 @@ static int cirrus_swap_rotate_degree_set(struct audio_device *adev, int degree)
     struct mixer *mixer;
     int ret;
 
+    /* Active-path gate first: with ASP actually loaded (default, or
+     * requested==DSP with an ASP fallback) CH_BAL is skipped exactly
+     * as the old PCM-Source gate skipped it -- same -ENODEV deferral
+     * and same once-only log, zero behaviour change. */
+    if (!dsp_path_is_active_dsp()) {
+        log_dsp_path_not_ready_once("CH_BAL rotation coefficients");
+        return -ENODEV;
+    }
     if (!adev->mixer || !cirrus_all_dsp_path_ready(adev->mixer)) {
         log_dsp_path_not_ready_once("CH_BAL rotation coefficients");
         return -ENODEV;
@@ -488,6 +627,13 @@ static int cirrus_swap_rotate_degree_set(struct audio_device *adev, int degree)
         note_ch_bal_written();
     else if (ret == -ENOENT)
         log_ch_bal_miss_once(degree);
+
+    /* DONE-instance checkpoint (no new thread): the gate reads above
+     * already fed the Booted-flip tracker; demote any DONE bound to a
+     * superseded DSP instance and kick the worker to rewrite it.
+     * Runs outside ch_bal_lock (lock order: ch_bal_lock is released
+     * first); a no-op in ASP, where we returned above. */
+    calib_invalidate_stale_done(adev);
 
     return ret;
 }
@@ -707,7 +853,17 @@ int speaker_rotation_apply(struct audio_device *adev)
  *
  * Per-speaker state classification (the transitions are annotated at
  * each site in speaker_calib_thread()):
- *   PENDING -> DONE:     all four CAL_* controls written.
+ *   PENDING -> DONE:     all four CAL_* controls written, bound to a
+ *                        DSP-instance snapshot (see the DONE-binding
+ *                        comment at calib_capture_snapshot()).
+ *   DONE -> PENDING:     the instance snapshot went stale at an
+ *                        existing gate checkpoint (boot-generation
+ *                        flip 1->0->1, firmware index/enum change,
+ *                        or CSPL leaving RUNNING: firmware reload /
+ *                        shared reset / stop-boot recovery).  The
+ *                        worker then rewrites the real calibration;
+ *                        nothing is written to persist and no
+ *                        recalibration is triggered.
  *   PENDING -> PENDING:  transient/not-ready - DSP path gate fails,
  *                        calibration file temporarily unavailable
  *                        (fopen fails, empty file, short read),
@@ -917,6 +1073,10 @@ enum calib_spk_state {
 static pthread_mutex_t calib_lock = PTHREAD_MUTEX_INITIALIZER;
 static int calib_spk_state[SPEAKER_ROTATION_NUM_SPK];
 static bool calib_thread_running = false;
+/* Set when a kick arrives while a worker run is in progress; the
+ * running worker honours it at exit (rerun if anything is still
+ * pending) so a mid-run DONE->PENDING demotion is never lost. */
+static bool calib_kick_again = false;
 
 struct calib_thread_arg {
     int snd_card;
@@ -926,6 +1086,238 @@ static void calib_set_spk_state(int spk, int state)
 {
     pthread_mutex_lock(&calib_lock);
     calib_spk_state[spk - 1] = state;
+    pthread_mutex_unlock(&calib_lock);
+}
+
+static int calib_get_spk_state(int spk)
+{
+    int state;
+
+    pthread_mutex_lock(&calib_lock);
+    state = calib_spk_state[spk - 1];
+    pthread_mutex_unlock(&calib_lock);
+    return state;
+}
+
+/*
+ * DONE <-> DSP-instance binding.
+ *
+ * CALIB_DONE alone is not trusted across a DSP power cycle: the
+ * coefficients live in the running firmware instance, so a shared-
+ * reset pulse, a firmware reload, or a stop/boot cycle silently
+ * discards them while the HAL state still says DONE.  Every DONE
+ * therefore stores a snapshot of the instance it was written to:
+ * the boot generation (below), DSP Booted, the firmware identity
+ * (kernel "DSP Firmware Index" plus the "DSP1 Firmware" enum id),
+ * CSPL state (coeff CSPL_STATE and the kernel "CSPL Mailbox
+ * Status"), and -- for reference only -- the kernel's read-only
+ * "SPKn Calibration Pushed" flag.  A later snapshot that disagrees
+ * on any instance-identity field demotes DONE -> PENDING and the
+ * worker rewrites the real calibration.  Unknown (-1 / invalid)
+ * fields are wildcards: a missing control never demotes by itself.
+ *
+ * Boot generation: calib_last_booted tracks the last definite
+ * Booted value observed at any existing gate read (spk_dsp_booted()
+ * feeds calib_note_booted()); an observed 0 -> 1 transition bumps
+ * the generation.  This catches 1->0->1 shared-reset flips and
+ * stop-then-boot recoveries whenever any checkpoint ran while the
+ * DSP was down, with no new thread and no polling added.
+ * speaker_rotation_init_dsp_path() also resets all of this on HAL
+ * (re-)init, as the process-static state requires.
+ *
+ * "Calibration Pushed" is deliberately NOT an identity field and
+ * never a stale trigger: the kernel sets it (sticky) only when a
+ * value staged through the legacy "DSP Set CAL_*" controls was
+ * pushed by wm_halo_apply_calibration() at power-up, and it is
+ * never cleared.  HAL direct coeff writes bypass that staging and
+ * remain the final values (the kernel applies any staged push
+ * BEFORE syncing the HAL coeff cache), so pushed==1 with an
+ * unchanged instance snapshot simply means "already pushed, do not
+ * rewrite identical values" (state stays DONE), while pushed==1
+ * with a changed snapshot still rewrites through the full real
+ * calibration path.  It is logged at demotion time for evidence.
+ */
+struct calib_dsp_snapshot {
+    bool valid;                 /* Booted==1 observed at capture */
+    unsigned int boot_generation;
+    int booted;                 /* 1/0, -1 unknown */
+    int fw_index;               /* -1 unknown */
+    int fw_enum_id;             /* -1 unknown */
+    int cspl_mailbox;           /* 0..3 known states, 255/-1 unknown */
+    uint32_t cspl_coeff;        /* valid only when cspl_coeff_valid */
+    bool cspl_coeff_valid;
+    int cal_pushed;             /* -1 unknown; reference only */
+};
+
+static struct calib_dsp_snapshot
+    calib_done_snapshot[SPEAKER_ROTATION_NUM_SPK];
+static int calib_last_booted[SPEAKER_ROTATION_NUM_SPK] = { -1, -1, -1, -1 };
+static unsigned int calib_boot_generation[SPEAKER_ROTATION_NUM_SPK];
+
+static void calib_note_booted(int spk, int booted)
+{
+    if (spk < 1 || spk > SPEAKER_ROTATION_NUM_SPK || booted < 0)
+        return;
+    pthread_mutex_lock(&calib_lock);
+    if (booted == 0) {
+        calib_last_booted[spk - 1] = 0;
+    } else {
+        if (calib_last_booted[spk - 1] == 0)
+            calib_boot_generation[spk - 1]++;
+        calib_last_booted[spk - 1] = 1;
+    }
+    pthread_mutex_unlock(&calib_lock);
+}
+
+static void calib_capture_snapshot(struct mixer *mixer, int spk,
+                                   struct calib_dsp_snapshot *snap)
+{
+    uint32_t cspl_coeff;
+
+    memset(snap, 0, sizeof(*snap));
+    snap->booted = -1;
+    snap->fw_index = -1;
+    snap->fw_enum_id = -1;
+    snap->cspl_mailbox = -1;
+    snap->cal_pushed = -1;
+    if (!mixer)
+        return;
+
+    snap->booted = spk_dsp_booted_raw(mixer, spk);
+    if (snap->booted >= 0)
+        calib_note_booted(spk, snap->booted);
+    spk_ctl_int_read(mixer, spk, "DSP Firmware Index", &snap->fw_index);
+    snap->fw_enum_id = spk_ctl_enum_id(mixer, spk, "DSP1 Firmware");
+    spk_ctl_int_read(mixer, spk, "CSPL Mailbox Status",
+                     &snap->cspl_mailbox);
+    /* Tinymix name check (kernel cs35l41.c SOC_SINGLE_EXT
+     * "Calibration Pushed", per-amp prefix SPKn): read-only. */
+    spk_ctl_int_read(mixer, spk, "Calibration Pushed", &snap->cal_pushed);
+    if (spk_cspl_state_read(mixer, spk, &cspl_coeff) == 0) {
+        snap->cspl_coeff = cspl_coeff;
+        snap->cspl_coeff_valid = true;
+    }
+
+    pthread_mutex_lock(&calib_lock);
+    snap->boot_generation = calib_boot_generation[spk - 1];
+    pthread_mutex_unlock(&calib_lock);
+    snap->valid = snap->booted == 1;
+}
+
+/* True when @cur does not belong to the instance the DONE snapshot
+ * was taken on.  Only called for DONE speakers; a DONE without a
+ * valid snapshot (captured across a flap) counts as stale so the
+ * rewrite re-captures against a quiescent instance. */
+static bool calib_snapshot_stale_for(int spk,
+                                     const struct calib_dsp_snapshot *cur,
+                                     struct calib_dsp_snapshot *done_copy)
+{
+    struct calib_dsp_snapshot done;
+    bool stale = false;
+
+    pthread_mutex_lock(&calib_lock);
+    if (calib_spk_state[spk - 1] != CALIB_DONE) {
+        pthread_mutex_unlock(&calib_lock);
+        return false;
+    }
+    done = calib_done_snapshot[spk - 1];
+    pthread_mutex_unlock(&calib_lock);
+    if (done_copy)
+        *done_copy = done;
+
+    if (!done.valid)
+        stale = true;
+    else if (cur->boot_generation != done.boot_generation)
+        stale = true;
+    else if (cur->booted == 0)
+        stale = true; /* snapshot was taken Booted==1; now down */
+    else if (cur->fw_index >= 0 && done.fw_index >= 0 &&
+             cur->fw_index != done.fw_index)
+        stale = true;
+    else if (cur->fw_enum_id >= 0 && done.fw_enum_id >= 0 &&
+             cur->fw_enum_id != done.fw_enum_id)
+        stale = true;
+    else if (done.cspl_mailbox == 0 && cur->cspl_mailbox >= 1 &&
+             cur->cspl_mailbox <= 3)
+        stale = true;
+    else if (done.cspl_coeff_valid && cur->cspl_coeff_valid &&
+             done.cspl_coeff == 0 && cur->cspl_coeff != 0)
+        stale = true;
+    /* cal_pushed intentionally excluded: reference only (above). */
+    return stale;
+}
+
+/* Demote one DONE speaker whose instance went stale.  Returns true
+ * when this call flipped DONE -> PENDING. */
+static bool calib_flip_done_if_stale(int spk,
+                                     const struct calib_dsp_snapshot *cur)
+{
+    struct calib_dsp_snapshot done;
+    bool flipped = false;
+
+    if (!calib_snapshot_stale_for(spk, cur, &done))
+        return false;
+
+    pthread_mutex_lock(&calib_lock);
+    if (calib_spk_state[spk - 1] == CALIB_DONE) {
+        calib_spk_state[spk - 1] = CALIB_PENDING;
+        flipped = true;
+    }
+    pthread_mutex_unlock(&calib_lock);
+    if (!flipped)
+        return false;
+
+    ALOGW("%s: SPK%d calibration DONE bound to a superseded DSP "
+          "instance (gen %u->%u, Booted %d->%d, FwIndex %d->%d, "
+          "FwEnum %d->%d, CSPL mailbox %d->%d, CSPL coeff valid %d/%u"
+          "->%d/%u, Calibration Pushed %d->%d, snap valid %d): "
+          "DONE->PENDING, rewriting real calibration",
+          __func__, spk, done.boot_generation, cur->boot_generation,
+          done.booted, cur->booted, done.fw_index, cur->fw_index,
+          done.fw_enum_id, cur->fw_enum_id, done.cspl_mailbox,
+          cur->cspl_mailbox, done.cspl_coeff_valid ? 1 : 0,
+          done.cspl_coeff, cur->cspl_coeff_valid ? 1 : 0,
+          cur->cspl_coeff, done.cal_pushed, cur->cal_pushed,
+          done.valid ? 1 : 0);
+    return true;
+}
+
+/* Existing-checkpoint invalidation sweep (CH_BAL gate pass, DSP
+ * test gate): capture the current instance per DONE speaker on
+ * adev->mixer (static controls; the CSPL coeff is a wildcard when
+ * the adev snapshot predates it) and demote stale DONEs, then kick
+ * the worker.  ASP-active is a no-op.  Returns demotion count. */
+static int calib_invalidate_stale_done(struct audio_device *adev)
+{
+    int flipped = 0;
+    int spk;
+
+    if (!adev || !dsp_path_is_active_dsp())
+        return 0;
+    for (spk = 1; spk <= SPEAKER_ROTATION_NUM_SPK; spk++) {
+        struct calib_dsp_snapshot cur;
+
+        if (calib_get_spk_state(spk) != CALIB_DONE)
+            continue;
+        calib_capture_snapshot(adev->mixer, spk, &cur);
+        if (calib_flip_done_if_stale(spk, &cur))
+            flipped++;
+    }
+    if (flipped) {
+        ALOGW("%s: %d speaker(s) demoted DONE->PENDING (superseded "
+              "DSP instance); kicking calibration rewrite",
+              __func__, flipped);
+        speaker_rotation_calib_kick(adev);
+    }
+    return flipped;
+}
+
+static void calib_set_done_snapshot(int spk,
+                                    const struct calib_dsp_snapshot *snap)
+{
+    pthread_mutex_lock(&calib_lock);
+    calib_spk_state[spk - 1] = CALIB_DONE;
+    calib_done_snapshot[spk - 1] = *snap;
     pthread_mutex_unlock(&calib_lock);
 }
 
@@ -947,10 +1339,35 @@ static void *speaker_calib_thread(void *arg)
         bool done = false;
         bool write_eio = false;
         bool ctl_not_created = false;
+        struct calib_dsp_snapshot done_snap;
+        bool have_done_snap = false;
 
-        pthread_mutex_lock(&calib_lock);
-        ret = calib_spk_state[spk - 1];
-        pthread_mutex_unlock(&calib_lock);
+        ret = calib_get_spk_state(spk);
+        if (ret == CALIB_DONE) {
+            /* DONE-instance recheck (existing worker checkpoint, no
+             * new thread): capture the current instance on a fresh
+             * mixer and demote if it supersedes the DONE snapshot
+             * -- firmware reload, Booted 1->0->1 shared-reset flip,
+             * or stop/boot recovery.  Unchanged instance (incl.
+             * kernel Calibration Pushed==1) keeps DONE with no
+             * rewrite of identical values; a changed instance falls
+             * through and is rewritten below in this same run,
+             * regardless of Calibration Pushed. */
+            struct mixer *fresh = mixer_open(snd_card);
+
+            if (fresh) {
+                struct calib_dsp_snapshot cur;
+
+                calib_capture_snapshot(fresh, spk, &cur);
+                mixer_close(fresh);
+                if (calib_flip_done_if_stale(spk, &cur))
+                    ret = CALIB_PENDING;
+            } else {
+                ALOGW("%s: SPK%d: mixer_open(%d) failed at DONE "
+                      "instance recheck; keeping DONE for this run, "
+                      "next kick retries", __func__, spk, snd_card);
+            }
+        }
         if (ret != CALIB_PENDING)
             continue;
 
@@ -976,6 +1393,27 @@ static void *speaker_calib_thread(void *arg)
                 log_dsp_path_not_ready_once("speaker calibration");
                 calib_set_spk_state(spk, CALIB_PENDING);
                 continue;
+            }
+            {
+                int pushed = -1;
+
+                /* Kernel "SPKn Calibration Pushed" read as a
+                 * reference before the real write path.  Kernel
+                 * staging only ever pushes values written through
+                 * the legacy "DSP Set CAL_*" controls
+                 * (wm_halo_apply_calibration at power-up, applied
+                 * BEFORE the coeff cache sync), so a HAL direct
+                 * coeff write below remains the final value and
+                 * the existing order semantic is unchanged.  The
+                 * flag never skips the file read/write validation
+                 * here: pending speakers always run the full real
+                 * calibration path. */
+                if (spk_ctl_int_read(gate_mixer, spk,
+                                     "Calibration Pushed",
+                                     &pushed) == 0)
+                    ALOGI("%s: SPK%d: kernel Calibration Pushed=%d "
+                          "(reference only; HAL coeff calibration "
+                          "path still runs)", __func__, spk, pushed);
             }
             mixer_close(gate_mixer);
             note_dsp_gate_passed();
@@ -1064,6 +1502,12 @@ static void *speaker_calib_thread(void *arg)
             }
 
             ret = write_speaker_calibration(mixer, spk, cal_r, ambient);
+            if (ret == 0) {
+                /* Bind DONE to the instance just written to,
+                 * captured on this same fresh mixer before close. */
+                calib_capture_snapshot(mixer, spk, &done_snap);
+                have_done_snap = true;
+            }
             mixer_close(mixer);
 
             if (ret == 0) {
@@ -1091,11 +1535,23 @@ static void *speaker_calib_thread(void *arg)
         }
 
         if (done) {
-            /* PENDING -> DONE: all four CAL_* controls written. */
-            calib_set_spk_state(spk, CALIB_DONE);
+            /* PENDING -> DONE: all four CAL_* controls written,
+             * bound to the captured DSP-instance snapshot. */
+            if (have_done_snap)
+                calib_set_done_snapshot(spk, &done_snap);
+            else
+                calib_set_spk_state(spk, CALIB_DONE);
             calibrated++;
-            ALOGI("%s: SPK%d calibration loaded (ambient %u)", __func__, spk,
-                  ambient);
+            if (have_done_snap)
+                ALOGI("%s: SPK%d calibration loaded (ambient %u, "
+                      "DONE instance gen %u fw-index %d fw-enum %d "
+                      "cspl-mailbox %d pushed %d)", __func__, spk,
+                      ambient, done_snap.boot_generation,
+                      done_snap.fw_index, done_snap.fw_enum_id,
+                      done_snap.cspl_mailbox, done_snap.cal_pushed);
+            else
+                ALOGI("%s: SPK%d calibration loaded (ambient %u)",
+                      __func__, spk, ambient);
         } else {
             /* PENDING -> PENDING: gate collapsed mid-run, the CAL_*
              * controls / a fresh mixer were not ready within this
@@ -1118,9 +1574,12 @@ static void *speaker_calib_thread(void *arg)
     {
         int pending_mask = 0;
         int i;
+        bool kick_again = false;
 
         pthread_mutex_lock(&calib_lock);
         calib_thread_running = false;
+        kick_again = calib_kick_again;
+        calib_kick_again = false;
         for (i = 0; i < SPEAKER_ROTATION_NUM_SPK; i++) {
             if (calib_spk_state[i] == CALIB_PENDING)
                 pending_mask |= 1 << i;
@@ -1130,29 +1589,51 @@ static void *speaker_calib_thread(void *arg)
         ALOGI("%s: calibration worker finished: %d speaker(s) calibrated "
               "this run, still pending mask 0x%x", __func__, calibrated,
               pending_mask);
+
+        /* A kick that arrived mid-run (e.g. a DONE->PENDING demotion
+         * for a speaker this run had already passed) must not be
+         * dropped: spawn one follow-up run for whatever is still
+         * pending.  The flag was consumed above, so this cannot
+         * spin: the follow-up only happens once per mid-run kick. */
+        if (kick_again && pending_mask != 0) {
+            ALOGI("%s: calibration kick arrived during run and "
+                  "speakers remain pending (mask 0x%x); rerunning "
+                  "worker", __func__, pending_mask);
+            calib_kick_for_card(snd_card);
+        }
     }
     return NULL;
 }
 
 /* Start the calibration worker if any speaker is still pending and no
  * worker is running.  Normal return is immediate: callers (platform_
- * init, route/start/rotation applies) never wait for calibration. */
-static void speaker_rotation_calib_kick(struct audio_device *adev)
+ * init, route/start/rotation applies) never wait for calibration.
+ * Gated on the ACTIVE path: with ASP actually loaded the worker never
+ * runs (the old code spawned it only for its gate check to fail). */
+static void calib_kick_for_card(int snd_card)
 {
     struct calib_thread_arg *arg;
     pthread_t thread;
     bool need = false;
     int i;
 
+    if (!dsp_path_is_active_dsp())
+        return;
+
     pthread_mutex_lock(&calib_lock);
-    if (!calib_thread_running) {
-        for (i = 0; i < SPEAKER_ROTATION_NUM_SPK; i++) {
-            if (calib_spk_state[i] == CALIB_PENDING)
-                need = true;
-        }
-        if (need)
-            calib_thread_running = true;
+    if (calib_thread_running) {
+        /* Remember the kick: the running worker re-checks at exit
+         * and reruns if anything is still pending. */
+        calib_kick_again = true;
+        pthread_mutex_unlock(&calib_lock);
+        return;
     }
+    for (i = 0; i < SPEAKER_ROTATION_NUM_SPK; i++) {
+        if (calib_spk_state[i] == CALIB_PENDING)
+            need = true;
+    }
+    if (need)
+        calib_thread_running = true;
     pthread_mutex_unlock(&calib_lock);
 
     if (!need)
@@ -1167,7 +1648,7 @@ static void speaker_rotation_calib_kick(struct audio_device *adev)
               "the next kick", __func__);
         return;
     }
-    arg->snd_card = adev->snd_card;
+    arg->snd_card = snd_card;
 
     if (pthread_create(&thread, NULL, speaker_calib_thread, arg) != 0) {
         free(arg);
@@ -1179,6 +1660,18 @@ static void speaker_rotation_calib_kick(struct audio_device *adev)
         return;
     }
     pthread_detach(thread);
+}
+
+static void speaker_rotation_calib_kick(struct audio_device *adev)
+{
+    if (!adev)
+        return;
+    calib_kick_for_card(adev->snd_card);
+}
+
+void speaker_rotation_kick_calibration(struct audio_device *adev)
+{
+    speaker_rotation_calib_kick(adev);
 }
 
 int speaker_rotation_calib_init(struct audio_device *adev)
@@ -1193,38 +1686,99 @@ int speaker_rotation_calib_init(struct audio_device *adev)
 }
 
 /*
- * DSP test path: persist-property selection, safety gate and the
+ * DSP test path: requested/active selection, safety gate and the
  * stock cirrus_stream_type_set() Delta File selection.
  *
  * Selection property: "persist.vendor.audio.path" = "asp" (default,
- * including unset) or "dsp".  platform_init reads it once at HAL
- * start to choose mixer_paths.xml vs mixer_paths_dsp.xml, so a
- * change takes effect after a reboot / audioserver restart and the
- * ASP default is always the fallback.
+ * including unset) or "dsp".  It is read exactly ONCE per HAL start
+ * by speaker_rotation_init_dsp_path() below (called from
+ * platform_init immediately before mixer selection) and cached as
+ * requested_path; a change takes effect after a reboot /
+ * audioserver restart.  No runtime code re-reads the property:
+ * platform_init then reports the actually-loaded outcome through
+ * speaker_rotation_set_dsp_path_active() and every runtime path
+ * decision uses active_path (see the state machine comment near
+ * dsp_path_lock above).
  */
 #define SPEAKER_AUDIO_PATH_PROP "persist.vendor.audio.path"
 
-bool speaker_rotation_dsp_test_selected(void)
+void speaker_rotation_init_dsp_path(void)
 {
     char value[PROPERTY_VALUE_MAX] = {0};
+    bool requested;
+    int i;
 
+    /* The single persist.vendor.audio.path read for this HAL
+     * incarnation.  "dsp" -> requested DSP; anything else
+     * (unset/"asp"/unknown) -> requested ASP, the stock default. */
     property_get(SPEAKER_AUDIO_PATH_PROP, value, "");
-    return strcmp(value, "dsp") == 0;
+    requested = strcmp(value, "dsp") == 0;
+
+    pthread_mutex_lock(&dsp_path_lock);
+    dsp_path_requested = requested;
+    dsp_path_active_dsp = false; /* until platform_init loads a mixer */
+    dsp_path_initialized = true;
+    pthread_mutex_unlock(&dsp_path_lock);
+
+    /* HAL (re-)init state reset: calibration states/snapshots and
+     * boot-generation tracking start clean, as a fresh process
+     * would, so no DONE from a previous incarnation can leak into
+     * this one.  (platform_init runs before the calibration kick.) */
+    pthread_mutex_lock(&calib_lock);
+    for (i = 0; i < SPEAKER_ROTATION_NUM_SPK; i++) {
+        calib_spk_state[i] = CALIB_PENDING;
+        memset(&calib_done_snapshot[i], 0,
+               sizeof(calib_done_snapshot[i]));
+        calib_last_booted[i] = -1;
+        calib_boot_generation[i] = 0;
+    }
+    calib_thread_running = false;
+    calib_kick_again = false;
+    pthread_mutex_unlock(&calib_lock);
+
+    pthread_mutex_lock(&ch_bal_lock);
+    ch_bal_cache_invalidate_locked();
+    pthread_mutex_unlock(&ch_bal_lock);
+
+    pthread_mutex_lock(&rotation_lock);
+    last_written_degree = -1;
+    cached_gsensor_degree = 0;
+    gsensor_degree_valid = false;
+    pthread_mutex_unlock(&rotation_lock);
+
+    ALOGI("%s: speaker path requested=%s active=asp(pending mixer "
+          "load decision by platform_init) prop=%s",
+          __func__, requested ? "dsp" : "asp",
+          value[0] != '\0' ? value : "(unset)");
 }
 
-/* "SPKn <infix> CSPL_STATE" == 0 (kernel CSPL_ST_RUNNING) for one
- * speaker.  CSPL_STATE is a 4-byte little/big-endian-agnostic zero
- * when running: the kernel compares be32_to_cpu(state) against
- * CSPL_ST_RUNNING (0), and every non-running state is non-zero, so
- * the raw 32-bit word read here is zero exactly when running.  Like
- * CH_BAL, every plausible control-name spelling is tried; a missing
- * control or a failed read counts as "not running". */
-static bool spk_cspl_state_running(struct mixer *mixer, int spk)
+/* Legacy compatibility name: returns the CACHED requested path
+ * (no property read).  Runtime path decisions must use
+ * speaker_rotation_dsp_path_active() instead. */
+bool speaker_rotation_dsp_test_selected(void)
+{
+    return speaker_rotation_dsp_path_requested() != 0;
+}
+
+/* "SPKn <infix> CSPL_STATE" raw read for one speaker.  CSPL_STATE
+ * is a 4-byte word that is zero exactly when running (kernel
+ * CSPL_ST_RUNNING): the kernel compares be32_to_cpu(state) against
+ * 0 and every non-running state is non-zero, so the raw word read
+ * here is zero iff running.  Like CH_BAL, every plausible
+ * control-name spelling is tried.  Returns 0 with *out set when a
+ * control resolved and read OK, -ENOENT when no spelling resolves
+ * on this mixer handle, -EIO when a resolved control failed to
+ * read.  The distinction matters: the adev->mixer snapshot taken
+ * at platform_init can predate the firmware-created CSPL_STATE
+ * controls, so "not found" there means "retry on a fresh handle",
+ * while a found control's live value is authoritative. */
+static int spk_cspl_state_read(struct mixer *mixer, int spk,
+                               uint32_t *out)
 {
     size_t i;
 
-    if (!mixer)
-        return false;
+    if (!mixer || !out)
+        return -ENOENT;
     for (i = 0; i < sizeof(spk_ctl_infixes) / sizeof(spk_ctl_infixes[0]);
          i++) {
         char name[64];
@@ -1236,10 +1790,95 @@ static bool spk_cspl_state_running(struct mixer *mixer, int spk)
         ctl = mixer_get_ctl_by_name(mixer, name);
         if (!ctl)
             continue;
-        if (mixer_ctl_get_array(ctl, &state, sizeof(state)) == 0)
+        if (mixer_ctl_get_array(ctl, &state, sizeof(state)) == 0) {
+            *out = state;
+            return 0;
+        }
+        return -EIO;
+    }
+    return -ENOENT;
+}
+
+static bool cspl_mixer_open_failed_logged = false;
+
+static void log_cspl_mixer_open_failed_once(int snd_card, int spk)
+{
+    bool already;
+
+    pthread_mutex_lock(&dsp_gate_log_lock);
+    already = cspl_mixer_open_failed_logged;
+    cspl_mixer_open_failed_logged = true;
+    pthread_mutex_unlock(&dsp_gate_log_lock);
+    if (!already)
+        ALOGW("%s: mixer_open(%d) failed for fresh CSPL_STATE read "
+              "SPK%d; not ready this event, next event retries",
+              __func__, snd_card, spk);
+}
+
+static void note_cspl_fresh_read_ok(void)
+{
+    pthread_mutex_lock(&dsp_gate_log_lock);
+    cspl_mixer_open_failed_logged = false;
+    pthread_mutex_unlock(&dsp_gate_log_lock);
+}
+
+/* CSPL_STATE==0 check for the DSP test gate, with the CH_BAL fresh
+ * handle fallback: when the CSPL_STATE coeff controls do not
+ * resolve on adev->mixer (snapshot predates firmware load), retry
+ * on the shared privately-held fresh handle -- the same ch_bal_mixer
+ * cache, ch_bal_lock, card-change invalidation and
+ * miss-invalidates rules as the CH_BAL path.  A control found on
+ * any live handle is read live, so a found-but-not-running value
+ * is authoritative and needs no fresh retry.  A fresh handle that
+ * still lacks the control is closed again, so the next event
+ * retries from scratch; failure here is event-scoped only (this
+ * call returns not-running) and never sleeps or blocks retries. */
+static bool spk_cspl_state_running_checked(struct audio_device *adev,
+                                           int spk)
+{
+    struct mixer *mixer;
+    uint32_t state = 0;
+    int ret;
+
+    ret = spk_cspl_state_read(adev->mixer, spk, &state);
+    if (ret == 0)
+        return state == 0;
+    if (ret == -EIO)
+        return false;
+    /* -ENOENT on adev->mixer: fresh handle path. */
+    pthread_mutex_lock(&ch_bal_lock);
+    if (ch_bal_mixer && ch_bal_mixer_card != adev->snd_card)
+        ch_bal_cache_invalidate_locked();
+    mixer = ch_bal_mixer;
+    if (mixer) {
+        ret = spk_cspl_state_read(mixer, spk, &state);
+        if (ret == 0) {
+            pthread_mutex_unlock(&ch_bal_lock);
+            note_cspl_fresh_read_ok();
             return state == 0;
+        }
+        /* Cached handle does not see the control (stale snapshot
+         * or it was lost): drop it and try exactly one fresh open,
+         * mirroring the CH_BAL miss rule. */
+        ch_bal_cache_invalidate_locked();
+    }
+    mixer = mixer_open(adev->snd_card);
+    if (!mixer) {
+        pthread_mutex_unlock(&ch_bal_lock);
+        log_cspl_mixer_open_failed_once(adev->snd_card, spk);
         return false;
     }
+    ch_bal_mixer = mixer;
+    ch_bal_mixer_card = adev->snd_card;
+    memset(ch_bal_hit_valid, 0, sizeof(ch_bal_hit_valid));
+    ret = spk_cspl_state_read(mixer, spk, &state);
+    if (ret == 0) {
+        pthread_mutex_unlock(&ch_bal_lock);
+        note_cspl_fresh_read_ok();
+        return state == 0;
+    }
+    ch_bal_cache_invalidate_locked();
+    pthread_mutex_unlock(&ch_bal_lock);
     return false;
 }
 
@@ -1265,14 +1904,28 @@ int speaker_rotation_dsp_test_ready(struct audio_device *adev)
 {
     int spk;
     const char *blocker = NULL;
+    int flipped;
 
-    if (!speaker_rotation_dsp_test_selected())
+    /* Active-path gate: ASP actually loaded (default, or
+     * requested==DSP with an ASP fallback) passes immediately with
+     * zero behaviour change; the requested flag is never consulted
+     * at runtime. */
+    if (!speaker_rotation_dsp_path_active(adev))
         return 1;
+
+    /* DONE-instance checkpoint first: any DONE bound to a superseded
+     * DSP instance (firmware reload, Booted flip) is demoted to
+     * PENDING here and kicked for a real rewrite, so calib_all_done()
+     * below already reflects the current instance on this event. */
+    flipped = calib_invalidate_stale_done(adev);
 
     /* The calibration worker can only progress while the DSP path
      * comes up (DSP1 preload at route init); kick it without ever
-     * blocking the caller and without any sleep/polling here. */
-    if (adev)
+     * blocking the caller and without any sleep/polling here.  (The
+     * demotion sweep above already kicked when it flipped a speaker;
+     * kick here only when it did not, to avoid a redundant mid-run
+     * kick_again.) */
+    if (adev && flipped == 0)
         speaker_rotation_calib_kick(adev);
 
     if (!adev || !adev->mixer ||
@@ -1284,7 +1937,11 @@ int speaker_rotation_dsp_test_ready(struct audio_device *adev)
                   "written for all four amplifiers yet)";
     } else {
         for (spk = 1; spk <= SPEAKER_ROTATION_NUM_SPK; spk++) {
-            if (!spk_cspl_state_running(adev->mixer, spk)) {
+            /* Fresh-handle aware: CSPL_STATE coeff controls created
+             * by the firmware after the adev->mixer snapshot are
+             * retried on the shared CH_BAL fresh handle before
+             * declaring not-ready for this event.  No sleep. */
+            if (!spk_cspl_state_running_checked(adev, spk)) {
                 blocker = "CSPL_STATE not RUNNING (0) on all four "
                           "amplifiers";
                 break;
@@ -1309,6 +1966,7 @@ int speaker_rotation_dsp_test_ready(struct audio_device *adev)
 
     pthread_mutex_lock(&dsp_gate_log_lock);
     dsp_test_blocked_logged = false;
+    cspl_mixer_open_failed_logged = false;
     pthread_mutex_unlock(&dsp_gate_log_lock);
     note_dsp_gate_passed();
     return 1;
@@ -1372,9 +2030,12 @@ static void cirrus_stream_type_apply(struct audio_device *adev)
     }
     pthread_mutex_unlock(&rotation_lock);
 
-    /* Same full-DSP-path gate as CH_BAL/calibration: in ASP mode
-     * (or before the firmware is up) this is a silent no-op and the
-     * selection is retried on the next route/start event. */
+    /* Same active-path + full-DSP-path gate as CH_BAL/calibration:
+     * with ASP actually loaded (or before the firmware is up) this
+     * is a silent no-op and the selection is retried on the next
+     * route/start event. */
+    if (!dsp_path_is_active_dsp())
+        return;
     if (!cirrus_all_dsp_path_ready(adev->mixer))
         return;
 

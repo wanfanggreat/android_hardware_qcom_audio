@@ -3463,27 +3463,35 @@ void *platform_init(struct audio_device *adev)
          * long as the mixer files are named as per above assumption.
         */
 #ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
-        /* TB-J716F DSP test path: persist.vendor.audio.path=dsp
-         * selects the DSP mixer variant (SPK1..4 PCM Source=DSP in
-         * speaker/speaker-mono) installed next to the default ASP
-         * mixer_paths.xml.  Read once here at HAL start, so a
-         * change takes effect after reboot / audioserver restart;
-         * unset/"asp" (and any resolve failure) keeps the stock
-         * chain below byte-for-byte.  On success the resolved DSP
-         * path stays in mixer_xml_file and the chain is skipped;
-         * the shared load tail below handles it exactly once.  See
-         * speaker_rotation.c. */
-        if (speaker_rotation_dsp_test_selected()) {
+        /* TB-J716F DSP test path, requested/active state machine:
+         * speaker_rotation_init_dsp_path() performs the ONLY read
+         * of persist.vendor.audio.path for this HAL incarnation
+         * (cached requested_path: "dsp" -> DSP, else ASP) and resets
+         * the calibration-instance tracking.  This block only
+         * resolves the file name; active_path is decided after the
+         * shared load below from the actual load outcome -- DSP
+         * only when the DSP file resolved AND loaded, ASP on every
+         * fallback -- via speaker_rotation_set_dsp_path_active().
+         * Runtime code never re-reads the property and decides the
+         * path from active_path only.  See speaker_rotation.c. */
+        bool dsp_mixer_selected = false;
+
+        speaker_rotation_init_dsp_path();
+        if (speaker_rotation_dsp_path_requested()) {
             strlcpy(mixer_xml_file, "mixer_paths_dsp.xml",
                     sizeof(mixer_xml_file));
             if (audio_extn_utils_resolve_config_file(mixer_xml_file)) {
-                ALOGI("%s: persist.vendor.audio.path=dsp, loading "
-                      "DSP mixer file: %s", __func__, mixer_xml_file);
+                dsp_mixer_selected = true;
+                ALOGI("%s: speaker path requested=dsp active=asp"
+                      "(pending load) resolved DSP mixer file: %s",
+                      __func__, mixer_xml_file);
             } else {
-                ALOGW("%s: DSP mixer selected but "
-                      "mixer_paths_dsp.xml not found, falling back "
-                      "to the default mixer chain", __func__);
+                ALOGW("%s: speaker path requested=dsp active=asp "
+                      "reason=dsp-mixer-file-not-found file="
+                      "mixer_paths_dsp.xml falling back to the "
+                      "default ASP mixer chain", __func__);
                 memset(mixer_xml_file, 0, sizeof(mixer_xml_file));
+                speaker_rotation_set_dsp_path_active(0);
             }
         }
 #endif
@@ -3515,6 +3523,75 @@ void *platform_init(struct audio_device *adev)
             get_xml_file_path(MIXER_XML_PATH_AUXPCM_NAME)) == -ENOSYS) {
             adev->audio_route = audio_route_init(adev->snd_card, mixer_xml_file);
         }
+#ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
+        if (speaker_rotation_dsp_path_requested() &&
+            dsp_mixer_selected && adev->audio_route) {
+            /* Normal DSP load: the DSP file resolved and produced
+             * an audio route. */
+            speaker_rotation_set_dsp_path_active(1);
+            ALOGI("%s: speaker path requested=dsp active=dsp "
+                  "loaded=%s", __func__, mixer_xml_file);
+        } else if (speaker_rotation_dsp_path_requested() &&
+                   dsp_mixer_selected && !adev->audio_route) {
+            /* Parse/load failure of the DSP file: audio_route_init
+             * returns NULL on fopen/XML-parse error and frees its
+             * partial state without applying mixer values, so
+             * retrying once with the stock ASP chain is safe.
+             * active_path is ASP from here on. */
+            ALOGE("%s: speaker path requested=dsp active=asp "
+                  "reason=dsp-mixer-parse/load-failed file=%s "
+                  "no audio route produced", __func__,
+                  mixer_xml_file);
+            speaker_rotation_set_dsp_path_active(0);
+            memset(mixer_xml_file, 0, sizeof(mixer_xml_file));
+            snprintf(mixer_xml_file, sizeof(mixer_xml_file), "%s_%s_%s.xml",
+                             MIXER_XML_BASE_STRING, snd_split_handle->snd_card,
+                             snd_split_handle->form_factor);
+            if (!audio_extn_utils_resolve_config_file(mixer_xml_file)) {
+                memset(mixer_xml_file, 0, sizeof(mixer_xml_file));
+                snprintf(mixer_xml_file, sizeof(mixer_xml_file), "%s_%s.xml",
+                             MIXER_XML_BASE_STRING, snd_split_handle->variant);
+
+                if (!audio_extn_utils_resolve_config_file(mixer_xml_file)) {
+                    memset(mixer_xml_file, 0, sizeof(mixer_xml_file));
+                    snprintf(mixer_xml_file, sizeof(mixer_xml_file), "%s_%s.xml",
+                                 MIXER_XML_BASE_STRING, snd_split_handle->snd_card);
+
+                    if (!audio_extn_utils_resolve_config_file(mixer_xml_file)) {
+                        memset(mixer_xml_file, 0, sizeof(mixer_xml_file));
+                        strlcpy(mixer_xml_file, MIXER_XML_DEFAULT_PATH, MIXER_PATH_MAX_LENGTH);
+                        audio_extn_utils_resolve_config_file(mixer_xml_file);
+                    }
+                }
+            }
+            ALOGW("%s: speaker path requested=dsp active=asp "
+                  "reason=asp-fallback-after-dsp-load-failure "
+                  "retrying load with %s", __func__, mixer_xml_file);
+            ALOGD("%s: Loading mixer file: %s", __func__, mixer_xml_file);
+            if (audio_extn_read_xml(adev, adev->snd_card, mixer_xml_file,
+                get_xml_file_path(MIXER_XML_PATH_AUXPCM_NAME)) == -ENOSYS) {
+                adev->audio_route = audio_route_init(adev->snd_card, mixer_xml_file);
+            }
+            if (adev->audio_route) {
+                ALOGI("%s: speaker path requested=dsp active=asp "
+                      "fallback-loaded=%s", __func__, mixer_xml_file);
+            } else {
+                ALOGE("%s: speaker path requested=dsp active=asp "
+                      "reason=asp-fallback-also-failed file=%s; "
+                      "aborting platform_init below", __func__,
+                      mixer_xml_file);
+            }
+        } else {
+            /* Requested ASP (default), or requested DSP whose file
+             * was not found above: the stock chain result above is
+             * the active path. */
+            speaker_rotation_set_dsp_path_active(0);
+            ALOGI("%s: speaker path requested=%s active=asp file=%s",
+                  __func__,
+                  speaker_rotation_dsp_path_requested() ? "dsp" : "asp",
+                  mixer_xml_file);
+        }
+#endif
     }
     audio_extn_perf_lock_release(&adev->perf_lock_handle);
     if (!adev->audio_route) {
@@ -12251,6 +12328,16 @@ int platform_apply_speaker_rotation(struct audio_device *adev)
 int platform_speaker_prot_calib_init(struct audio_device *adev)
 {
     return speaker_rotation_calib_init(adev);
+}
+
+int platform_speaker_dsp_path_active(struct audio_device *adev)
+{
+    return speaker_rotation_dsp_path_active(adev);
+}
+
+void platform_speaker_kick_calibration(struct audio_device *adev)
+{
+    speaker_rotation_kick_calibration(adev);
 }
 
 int platform_speaker_dsp_test_ready(struct audio_device *adev)

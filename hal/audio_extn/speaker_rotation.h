@@ -75,28 +75,58 @@ int speaker_rotation_apply(struct audio_device *adev);
 int speaker_rotation_calib_init(struct audio_device *adev);
 
 /*
- * DSP test-path selection (TB-J716F, stock-parity experiment path).
+ * DSP test-path requested/active state machine (TB-J716F).
  *
- * The property "persist.vendor.audio.path" selects which mixer_paths
- * variant platform_init() loads at HAL start: unset / "asp" (default)
- * loads the stock chain ending in mixer_paths.xml (PCM Source=ASP
- * passthrough); "dsp" loads mixer_paths_dsp.xml instead (PCM
- * Source=DSP).  The property is consulted once per HAL start, so a
- * change takes effect after a reboot (or audioserver restart).
+ * requested_path is read ONCE from "persist.vendor.audio.path" by
+ * speaker_rotation_init_dsp_path() at platform_init ("dsp" -> DSP,
+ * anything else -> ASP) and then cached; the property is never
+ * re-read at runtime.  active_path is what platform_init actually
+ * loaded: DSP only when requested==DSP AND mixer_paths_dsp.xml
+ * resolved AND loaded successfully; every failure (file missing,
+ * parse/load failure) falls back to the stock ASP chain and leaves
+ * active==ASP.  All runtime path decisions (safety gate, CH_BAL
+ * ASP skip, calibration-worker gate) use active_path only.
+ *
+ * Encodings: speaker paths are returned as int, 1 == DSP, 0 == ASP.
+ */
+void speaker_rotation_init_dsp_path(void);
+int speaker_rotation_dsp_path_requested(void);
+void speaker_rotation_set_dsp_path_active(int active_dsp);
+/* Contract for audio_hw.c (via platform_speaker_dsp_path_active()):
+ * 1 when the DSP mixer variant is the active (actually loaded)
+ * path, 0 when ASP is active.  @adev is unused (single HAL-global
+ * path state) and may be assumed valid by callers.
+ */
+int speaker_rotation_dsp_path_active(struct audio_device *adev);
+/* Legacy name kept for compatibility: now returns the CACHED
+ * requested path (1 == dsp requested), without any property read.
+ * Runtime code must use speaker_rotation_dsp_path_active(), not
+ * this, to decide the actual path.
  */
 bool speaker_rotation_dsp_test_selected(void);
 
+/* Contract for audio_hw.c (via platform_speaker_kick_calibration()):
+ * non-blocking kick of the calibration worker; no-op when ASP is
+ * active, when nothing is pending, or while a worker is already
+ * running (a kick during a run is remembered and honoured when the
+ * run finishes, so a DONE->PENDING flip mid-run is not lost).
+ */
+void speaker_rotation_kick_calibration(struct audio_device *adev);
+
 /* Safety gate for the DSP test path.  Returns 1 when speaker output
- * may proceed: immediately when the DSP test path is not selected
- * (ASP default, zero behaviour change), or when it is selected and
- * the protection path is fully ready on all four amplifiers --
- * SPKn PCM Source=DSP, SPKn DSP Booted=1, SPKn DSP1
- * Firmware=protection, CSPL_STATE==0 (CSPL_ST_RUNNING), and the
- * calibration worker has completed (CAL_* written) for every
- * speaker.  Otherwise kicks the calibration worker, logs the refusal
- * once, and returns 0 so the caller keeps the speaker silent.  There
- * is deliberately no bypass: protection/calibration failures stay
- * silent in DSP test mode; recovery is the ASP property + reboot.
+ * may proceed: immediately when ASP is the ACTIVE path (including
+ * requested==DSP with an ASP fallback load; zero behaviour
+ * change), or when DSP is active and the protection path is fully
+ * ready on all four amplifiers -- SPKn PCM Source=DSP, SPKn DSP
+ * Booted=1, SPKn DSP1 Firmware=protection, CSPL_STATE==0
+ * (CSPL_ST_RUNNING), and calibration DONE bound to the current DSP
+ * instance for every speaker.  A DONE whose DSP-instance snapshot
+ * went stale (firmware reload / reboot flip) is demoted to PENDING
+ * here and rewritten by the worker.  Otherwise kicks the
+ * calibration worker, logs the refusal once, and returns 0 so the
+ * caller keeps the speaker silent.  There is deliberately no
+ * bypass: protection/calibration failures stay silent while DSP is
+ * active; recovery is requested=asp + reboot.
  */
 int speaker_rotation_dsp_test_ready(struct audio_device *adev);
 
