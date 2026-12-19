@@ -698,16 +698,29 @@ int speaker_rotation_apply(struct audio_device *adev)
  * is no resident polling thread, no unbounded retry and no periodic
  * timer anywhere.
  *
- * Per-speaker state: PENDING -> DONE (written) or GAVE_UP (persist
- * data missing/invalid, or an unrecoverable write error: re-reading
- * the same unchanging persist files cannot succeed, so those speakers
- * are not retried until HAL restart, exactly as stock read them once
- * at init).  Missing/invalid persist data is logged with ALOGE and
- * that speaker is skipped: no data is ever fabricated, no
- * recalibration is triggered and nothing is written back to persist.
- * All four CAL_* controls are resolved before anything is written for
- * a speaker (stock only retried CAL_R and dereferenced the others
- * unchecked).
+ * Per-speaker state classification (the transitions are annotated at
+ * each site in speaker_calib_thread()):
+ *   PENDING -> DONE:     all four CAL_* controls written.
+ *   PENDING -> PENDING:  transient/not-ready - DSP path gate fails,
+ *                        calibration file temporarily unavailable
+ *                        (fopen fails, empty file, short read), or
+ *                        CAL_* controls not yet created (firmware not
+ *                        loaded).  Retried only when a later existing
+ *                        event kicks the worker again.
+ *   PENDING -> GAVE_UP:  confirmed bad data (content present but
+ *                        malformed or numerically invalid: length
+ *                        >32, strtol trailing characters / no digits /
+ *                        range error, value outside int32,
+ *                        0xffffffff sentinel) or an unrecoverable write
+ *                        error after the controls resolved.  Re-reading
+ *                        the same persist files cannot succeed, so
+ *                        these speakers are not retried until HAL
+ *                        restart, exactly as stock read them once.
+ * Missing/invalid persist data is logged and that speaker is skipped:
+ * no data is ever fabricated or defaulted, no recalibration is
+ * triggered and nothing is written back to persist.  All four CAL_*
+ * controls are resolved before anything is written for a speaker
+ * (stock only retried CAL_R and dereferenced the others unchecked).
  *
  * Deliberately NOT restored here: the smartpa_cal calibration thread
  * (libcirrusspkrprot, /dev/msm_cirrus_playback) and the
@@ -727,6 +740,15 @@ int speaker_rotation_apply(struct audio_device *adev)
  * the int32 range are rejected: the stock primary runtime is 32-bit,
  * whose strtol() range-fails such input, and truncating it on LP64
  * would fabricate a different coefficient.
+ *
+ * Return classification for the caller (see the state table above):
+ *   0       parsed successfully;
+ *   -EAGAIN temporarily unavailable (fopen fails for any reason -
+ *           ENOENT/EACCES/...; empty file, presumably still being
+ *           created; seek/read failure) - keep CALIB_PENDING;
+ *   -EINVAL confirmed format/numeric error with content present
+ *           (length >32, strtol trailing/no digits/range error, value
+ *           outside int32) - CALIB_GAVE_UP.
  */
 static int read_calibration_file(const char *path, uint32_t *out)
 {
@@ -738,12 +760,29 @@ static int read_calibration_file(const char *path, uint32_t *out)
 
     fp = fopen(path, "rb");
     if (!fp) {
-        ALOGE("%s: failed to open %s: %s", __func__, path, strerror(errno));
-        return -EINVAL;
+        /* Temporarily unavailable (not created yet, EACCES while the
+         * persist mount settles, ...): not a format error, the caller
+         * keeps the speaker CALIB_PENDING for the next kick. */
+        ALOGW("%s: failed to open %s: %s (temporarily unavailable)",
+              __func__, path, strerror(errno));
+        return -EAGAIN;
     }
 
-    if (fseek(fp, 0, SEEK_END) != 0 || (len = ftell(fp)) < 1 || len > 0x20 ||
-        ferror(fp)) {
+    if (fseek(fp, 0, SEEK_END) != 0 || (len = ftell(fp)) < 0 || ferror(fp)) {
+        ALOGW("%s: %s file read error, length %ld (temporarily "
+              "unavailable)", __func__, path, len);
+        fclose(fp);
+        return -EAGAIN;
+    }
+    if (len == 0) {
+        /* Empty file: the writer may still be creating it.  Treat as
+         * temporarily unavailable, not as confirmed bad data. */
+        ALOGW("%s: %s file is empty (temporarily unavailable)",
+              __func__, path);
+        fclose(fp);
+        return -EAGAIN;
+    }
+    if (len > 0x20) {
         ALOGE("%s: %s file read error, length %ld", __func__, path, len);
         fclose(fp);
         return -EINVAL;
@@ -752,9 +791,12 @@ static int read_calibration_file(const char *path, uint32_t *out)
     rewind(fp);
     memset(buf, 0, sizeof(buf));
     if (!fgets(buf, sizeof(buf), fp)) {
-        ALOGE("%s: %s fgets failed", __func__, path);
+        /* The file shrank or errored between sizing and reading:
+         * transient, keep pending rather than condemning the data. */
+        ALOGW("%s: %s fgets failed (temporarily unavailable)", __func__,
+              path);
         fclose(fp);
-        return -EINVAL;
+        return -EAGAIN;
     }
     fclose(fp);
 
@@ -805,7 +847,9 @@ static int write_calibration_value(struct mixer_ctl *ctl, const char *ctl_name,
 /* Program CAL_R/CAL_STATUS/CAL_CHECKSUM/CAL_AMBIENT for one speaker on
  * the given mixer handle.  All four controls are resolved before any
  * write.  Returns 0 on success, -ENOENT when a control is missing
- * (caller may retry), -EIO on write error. */
+ * (not yet created by the firmware: the caller retries only inside
+ * its bounded budget and otherwise keeps CALIB_PENDING; this is never
+ * counted as a data-format error), -EIO on write error. */
 static int write_speaker_calibration(struct mixer *mixer, int spk,
                                      uint32_t cal_r, uint32_t ambient)
 {
@@ -892,6 +936,7 @@ static void *speaker_calib_thread(void *arg)
         int attempt;
         bool done = false;
         bool gave_up = false;
+        bool ctl_not_created = false;
 
         pthread_mutex_lock(&calib_lock);
         ret = calib_spk_state[spk - 1];
@@ -929,7 +974,18 @@ static void *speaker_calib_thread(void *arg)
         snprintf(path, sizeof(path), "/mnt/vendor/persist/audio/spk_%d_cal_r",
                  spk);
         ret = read_calibration_file(path, &cal_r);
+        if (ret == -EAGAIN) {
+            /* PENDING -> PENDING: file temporarily unavailable; a
+             * later kick re-reads it.  No data is fabricated. */
+            ALOGW("%s: SPK%d: calibration data in %s temporarily "
+                  "unavailable; speaker stays pending (no "
+                  "recalibration triggered)", __func__, spk, path);
+            calib_set_spk_state(spk, CALIB_PENDING);
+            continue;
+        }
         if (ret < 0) {
+            /* PENDING -> GAVE_UP: content present but confirmed
+             * malformed/numerically invalid. */
             ALOGE("%s: SPK%d: no usable calibration data in %s, skipping "
                   "speaker (no recalibration triggered)", __func__, spk, path);
             calib_set_spk_state(spk, CALIB_GAVE_UP);
@@ -939,19 +995,32 @@ static void *speaker_calib_thread(void *arg)
         snprintf(path, sizeof(path), "/mnt/vendor/persist/audio/spk_%d_ambient",
                  spk);
         ret = read_calibration_file(path, &ambient);
+        if (ret == -EAGAIN) {
+            /* PENDING -> PENDING: see the cal_r case above. */
+            ALOGW("%s: SPK%d: ambient data in %s temporarily "
+                  "unavailable; speaker stays pending", __func__, spk,
+                  path);
+            calib_set_spk_state(spk, CALIB_PENDING);
+            continue;
+        }
         if (ret < 0) {
+            /* PENDING -> GAVE_UP: confirmed bad ambient data. */
             ALOGE("%s: SPK%d: no usable ambient data in %s, skipping speaker",
                   __func__, spk, path);
             calib_set_spk_state(spk, CALIB_GAVE_UP);
             continue;
         }
 
-        if (cal_r == 0xffffffffu) {
-            /* cal_r + 1 (the CAL_CHECKSUM input) would wrap; stock
-             * aborts via UBSan here.  Skip the speaker instead, before
-             * writing anything (no fabricated coefficients). */
-            ALOGE("%s: SPK%d: cal_r 0xffffffff is invalid, skipping speaker",
-                  __func__, spk);
+        if (cal_r == 0xffffffffu || ambient == 0xffffffffu) {
+            /* PENDING -> GAVE_UP: 0xffffffff is the uncalibrated
+             * sentinel (a parsed -1), i.e. confirmed-invalid data, not
+             * a transient.  cal_r + 1 (the CAL_CHECKSUM input) would
+             * also wrap; stock aborts via UBSan here.  Skip the
+             * speaker before writing anything (no fabricated
+             * coefficients). */
+            ALOGE("%s: SPK%d: 0xffffffff sentinel is invalid (cal_r %u, "
+                  "ambient %u), skipping speaker", __func__, spk, cal_r,
+                  ambient);
             calib_set_spk_state(spk, CALIB_GAVE_UP);
             continue;
         }
@@ -989,19 +1058,30 @@ static void *speaker_calib_thread(void *arg)
 
             if (ret == 0) {
                 done = true;
-            } else if (ret != -ENOENT) {
+            } else if (ret == -ENOENT) {
+                /* A CAL_* control has not been created yet (the
+                 * firmware may still be loading): transient, never a
+                 * format error.  Retry only inside this bounded
+                 * budget; exhausting it leaves the speaker
+                 * CALIB_PENDING below. */
+                ctl_not_created = true;
+                if (!last_attempt)
+                    usleep(CALIB_POLL_DELAY_US);
+            } else {
                 gave_up = true;
-            } else if (!last_attempt) {
-                usleep(CALIB_POLL_DELAY_US);
             }
         }
 
         if (done) {
+            /* PENDING -> DONE: all four CAL_* controls written. */
             calib_set_spk_state(spk, CALIB_DONE);
             calibrated++;
             ALOGI("%s: SPK%d calibration loaded (ambient %u)", __func__, spk,
                   ambient);
         } else if (gave_up) {
+            /* PENDING -> GAVE_UP: a resolved control rejected the
+             * write (unrecoverable within this run); not retried
+             * until HAL restart. */
             ALOGE("%s: SPK%d: failed to load speaker calibration (ret %d)",
                   __func__, spk, ret);
             calib_set_spk_state(spk, CALIB_GAVE_UP);
@@ -1010,6 +1090,10 @@ static void *speaker_calib_thread(void *arg)
              * controls / a fresh mixer were not ready within this
              * run's bounded budget.  Not a format error.  A later
              * DSP-ready apply event lazily kicks a new worker run. */
+            if (ctl_not_created)
+                ALOGW("%s: SPK%d: CAL_* controls not yet created; "
+                      "speaker stays pending, will retry on the next "
+                      "kick", __func__, spk);
             calib_set_spk_state(spk, CALIB_PENDING);
         }
     }
