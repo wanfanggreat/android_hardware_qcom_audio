@@ -2660,6 +2660,267 @@ static struct stream_in *get_priority_input(struct audio_device *adev)
     return priority_in;
 }
 
+#ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
+/*
+ * TB-J716F DSP test path: two-stage stream start.
+ *
+ * Stage 1 (routing): select_devices() builds the speaker route
+ * regardless of calibration readiness.  With the DSP mixer_paths
+ * variant that route applies PCM Source=DSP, which is what powers
+ * the CS35L41 DSPs / enters DAPM -- the firmware can only boot and
+ * the calibration worker can only finish once that route exists.
+ * The old start_output_stream() gate refused (-EAGAIN) before any
+ * routing, so the DSP never started, calibration never completed
+ * and every retry failed the same way (startup deadlock).
+ *
+ * Stage 2 (warmup): if the active path is DSP and the protection
+ * path is not fully ready yet, the stream is marked pending.
+ * out_write() then substitutes silence for real frames (providing
+ * the PCM data flow / clocks the route needs) and re-checks
+ * readiness on every buffer; the first buffer after readiness
+ * passes real audio through.  No real frame reaches the PCM (or
+ * the compress device) before all four amplifiers satisfy every
+ * pre-existing safety condition -- the gate itself is unchanged,
+ * only its position in the lifecycle moved.
+ *
+ * State is a small file-local table keyed by stream_out* instead
+ * of a new stream_out field: struct stream_out lives in
+ * audio_hw.h, outside this change's file ownership (audio_hw.c
+ * only).  Slots are released in stop_output_stream() (and again
+ * defensively in adev_close_output_stream()) before the stream
+ * memory can be freed and its address reused, so a key can never
+ * dangle.  Readiness is never cached across a stream lifecycle:
+ * arm() re-evaluates platform_speaker_dsp_path_active() and
+ * platform_speaker_dsp_test_ready() on every start/route, and
+ * B owns invalidating its calibration DONE state.
+ *
+ * Locking: lenovo_dsp_warmup_lock is a leaf lock, held only for
+ * table scans/copies and never while calling the platform_*
+ * helpers or taking adev/out locks.  The readiness check and the
+ * kick therefore run with no warmup lock held; out_write() adds
+ * no adev->lock at all (its caller already holds out->lock), so
+ * this HAL never waits on the calibration worker while holding
+ * the device lock.  platform_speaker_dsp_test_ready() keeps its
+ * existing semantics (all four: PCM Source=DSP + DSP Booted +
+ * protection firmware + CSPL_STATE==0 + calibration DONE, else
+ * not ready) and platform_speaker_kick_calibration() is
+ * non-blocking.  ASSUMED B NAMES (contract): the platform_api.h
+ * wrappers platform_speaker_dsp_path_active() /
+ * platform_speaker_kick_calibration() around
+ * speaker_rotation_dsp_path_active() /
+ * speaker_rotation_kick_calibration(); if B's platform_api.h
+ * lands with different wrapper names these two declarations (and
+ * call sites) are the only lines to rename.
+ */
+
+/* Warmup budget: calibration normally finishes well inside this;
+ * on expiry out_write() fails the stream (see out_write) so the
+ * framework can retry from a clean standby a full cycle later,
+ * instead of silencing the user indefinitely. */
+#define LENOVO_DSP_WARMUP_TIMEOUT_MS 3000
+#define LENOVO_DSP_WARMUP_MAX_STREAMS 16
+
+int platform_speaker_dsp_path_active(struct audio_device *adev);
+void platform_speaker_kick_calibration(struct audio_device *adev);
+
+struct lenovo_dsp_warmup_entry {
+    struct stream_out *out;
+    bool pending;
+    int64_t since_ns; /* SYSTEM_TIME_MONOTONIC ns when armed */
+};
+
+static struct lenovo_dsp_warmup_entry
+    lenovo_dsp_warmup_table[LENOVO_DSP_WARMUP_MAX_STREAMS];
+static pthread_mutex_t lenovo_dsp_warmup_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Hot-path fast path: zero unless some stream is pending (never
+ * in ASP mode, where arm() always clears).  Updated only under
+ * lenovo_dsp_warmup_lock; read with an acquire load in out_write. */
+static volatile int32_t lenovo_dsp_warmup_active_count;
+
+static struct lenovo_dsp_warmup_entry *
+lenovo_dsp_warmup_find_locked(struct stream_out *out)
+{
+    int i;
+
+    for (i = 0; i < LENOVO_DSP_WARMUP_MAX_STREAMS; i++) {
+        if (lenovo_dsp_warmup_table[i].out == out)
+            return &lenovo_dsp_warmup_table[i];
+    }
+    return NULL;
+}
+
+static struct lenovo_dsp_warmup_entry *
+lenovo_dsp_warmup_get_locked(struct stream_out *out)
+{
+    struct lenovo_dsp_warmup_entry *entry;
+    int i;
+
+    entry = lenovo_dsp_warmup_find_locked(out);
+    if (entry != NULL)
+        return entry;
+    for (i = 0; i < LENOVO_DSP_WARMUP_MAX_STREAMS; i++) {
+        if (lenovo_dsp_warmup_table[i].out == NULL) {
+            lenovo_dsp_warmup_table[i].out = out;
+            lenovo_dsp_warmup_table[i].pending = false;
+            lenovo_dsp_warmup_table[i].since_ns = 0;
+            return &lenovo_dsp_warmup_table[i];
+        }
+    }
+    return NULL;
+}
+
+static void lenovo_dsp_warmup_recount_locked(void)
+{
+    int32_t count = 0;
+    int i;
+
+    for (i = 0; i < LENOVO_DSP_WARMUP_MAX_STREAMS; i++) {
+        if (lenovo_dsp_warmup_table[i].pending)
+            count++;
+    }
+    lenovo_dsp_warmup_active_count = count;
+}
+
+static void lenovo_dsp_warmup_clear_pending(struct stream_out *out)
+{
+    struct lenovo_dsp_warmup_entry *entry;
+
+    if (out == NULL)
+        return;
+    pthread_mutex_lock(&lenovo_dsp_warmup_lock);
+    entry = lenovo_dsp_warmup_find_locked(out);
+    if (entry != NULL) {
+        entry->pending = false;
+        entry->since_ns = 0;
+        lenovo_dsp_warmup_recount_locked();
+    }
+    pthread_mutex_unlock(&lenovo_dsp_warmup_lock);
+}
+
+static void lenovo_dsp_warmup_release(struct stream_out *out)
+{
+    struct lenovo_dsp_warmup_entry *entry;
+
+    if (out == NULL)
+        return;
+    pthread_mutex_lock(&lenovo_dsp_warmup_lock);
+    entry = lenovo_dsp_warmup_find_locked(out);
+    if (entry != NULL) {
+        entry->out = NULL;
+        entry->pending = false;
+        entry->since_ns = 0;
+        lenovo_dsp_warmup_recount_locked();
+    }
+    pthread_mutex_unlock(&lenovo_dsp_warmup_lock);
+}
+
+/*
+ * (Re)evaluate one output stream for DSP warmup.
+ * reset_deadline=true at every start_output_stream entry (first
+ * play, pause/resume restart, retry after a warmup timeout);
+ * false from select_devices() route rebuilds, so a mid-warmup
+ * reroute does not extend the deadline, while a mid-stream
+ * switch away from and back to speaker still arms (the entry is
+ * not pending then).  ASP-active and non-speaker streams always
+ * clear and return 0.  Returns -ENOMEM only when a DSP speaker
+ * stream is pending but no table slot is free, so the caller in
+ * start_output_stream can fail closed before routing/PCM open.
+ */
+static int lenovo_dsp_warmup_arm(struct stream_out *out, bool reset_deadline)
+{
+    struct audio_device *adev;
+    struct lenovo_dsp_warmup_entry *entry;
+    bool is_speaker;
+    bool kick = false;
+
+    if (out == NULL || out->dev == NULL)
+        return -EINVAL;
+    adev = out->dev;
+
+    is_speaker = compare_device_type(&out->device_list,
+                                     AUDIO_DEVICE_OUT_SPEAKER) ||
+                 compare_device_type(&out->device_list,
+                                     AUDIO_DEVICE_OUT_SPEAKER_SAFE);
+    if (!is_speaker || !platform_speaker_dsp_path_active(adev)) {
+        lenovo_dsp_warmup_clear_pending(out);
+        return 0;
+    }
+
+    /* No warmup lock and no adev lock taken here; the caller may
+     * already hold adev->lock (start/select paths) but we never
+     * wait for the worker -- B kicks it and finishes async. */
+    if (platform_speaker_dsp_test_ready(adev)) {
+        lenovo_dsp_warmup_clear_pending(out);
+        return 0;
+    }
+
+    pthread_mutex_lock(&lenovo_dsp_warmup_lock);
+    entry = lenovo_dsp_warmup_get_locked(out);
+    if (entry == NULL) {
+        pthread_mutex_unlock(&lenovo_dsp_warmup_lock);
+        ALOGE("%s: no DSP warmup slot for stream %p usecase %d, "
+              "failing closed", __func__, out, out->usecase);
+        return -ENOMEM;
+    }
+    if (!entry->pending || reset_deadline) {
+        entry->pending = true;
+        entry->since_ns = systemTime(SYSTEM_TIME_MONOTONIC);
+        kick = true;
+    }
+    lenovo_dsp_warmup_recount_locked();
+    pthread_mutex_unlock(&lenovo_dsp_warmup_lock);
+
+    if (kick)
+        platform_speaker_kick_calibration(adev);
+    return 0;
+}
+
+/* PCM/compress just opened: restart the warmup clock from the
+ * first silence buffer (not from route setup) and kick again.
+ * No-op for non-pending streams. */
+static void lenovo_dsp_warmup_begin_after_open(struct stream_out *out)
+{
+    struct lenovo_dsp_warmup_entry *entry;
+    bool kick = false;
+
+    if (out == NULL)
+        return;
+    pthread_mutex_lock(&lenovo_dsp_warmup_lock);
+    entry = lenovo_dsp_warmup_find_locked(out);
+    if (entry != NULL && entry->pending) {
+        entry->since_ns = systemTime(SYSTEM_TIME_MONOTONIC);
+        kick = true;
+    }
+    pthread_mutex_unlock(&lenovo_dsp_warmup_lock);
+
+    if (kick && out->dev != NULL)
+        platform_speaker_kick_calibration(out->dev);
+}
+
+static bool lenovo_dsp_warmup_pending_snapshot(struct stream_out *out,
+                                               int64_t *since_ns)
+{
+    struct lenovo_dsp_warmup_entry *entry;
+    bool pending = false;
+
+    if (since_ns != NULL)
+        *since_ns = 0;
+    if (out == NULL ||
+        android_atomic_acquire_load(&lenovo_dsp_warmup_active_count) == 0)
+        return false;
+
+    pthread_mutex_lock(&lenovo_dsp_warmup_lock);
+    entry = lenovo_dsp_warmup_find_locked(out);
+    if (entry != NULL && entry->pending) {
+        pending = true;
+        if (since_ns != NULL)
+            *since_ns = entry->since_ns;
+    }
+    pthread_mutex_unlock(&lenovo_dsp_warmup_lock);
+    return pending;
+}
+#endif /* LENOVO_CIRRUS_SPEAKERS_ENABLED */
+
 int select_devices(struct audio_device *adev, audio_usecase_t uc_id)
 {
     snd_device_t out_snd_device = SND_DEVICE_NONE;
@@ -3103,6 +3364,14 @@ int select_devices(struct audio_device *adev, audio_usecase_t uc_id)
                                             &voip_out->app_type_cfg.gain[0]);
     }
 
+#ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
+    /* Stage 1 ends here (route is up) and stage 2 begins: mark a
+     * DSP-active speaker PCM_PLAYBACK stream pending if not ready
+     * yet.  reset_deadline=false: rebuilds during warmup keep the
+     * original deadline, a fresh switch back to speaker re-arms. */
+    if (usecase->type == PCM_PLAYBACK && usecase->stream.out != NULL)
+        lenovo_dsp_warmup_arm(usecase->stream.out, false);
+#endif
     ALOGD("%s: done",__func__);
 
     return status;
@@ -3682,6 +3951,12 @@ static int stop_output_stream(struct stream_out *out)
     int ret = 0;
     struct audio_usecase *uc_info;
     struct audio_device *adev = out->dev;
+#ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
+    /* Drop the warmup slot first (idempotent): the next
+     * start_output_stream re-arms from the then-current active
+     * path/readiness, and no slot can outlive the stream. */
+    lenovo_dsp_warmup_release(out);
+#endif
     bool has_voip_usecase =
         get_usecase_from_list(adev, USECASE_AUDIO_PLAYBACK_VOIP) != NULL;
 
@@ -3858,20 +4133,35 @@ int start_output_stream(struct stream_out *out)
                                                       AUDIO_DEVICE_OUT_SPEAKER_SAFE);
 
 #ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
-    /* TB-J716F DSP test-mode safety gate: with
-     * persist.vendor.audio.path=dsp, speaker/SPEAKER_SAFE output is
-     * refused (-EAGAIN, before routing or PCM open, so the speaker
-     * stays silent and AudioFlinger simply retries on the next
-     * write) until the protection path is ready on all four CS35L41
-     * amplifiers (PCM Source=DSP + DSP Booted + protection firmware
-     * + CSPL_STATE RUNNING + calibration written).  ASP mode (the
-     * default) returns ready immediately and changes nothing.  The
-     * refusal is logged (rate-limited) and the calibration worker
-     * is kicked inside the gate; there is no bypass.  See
-     * speaker_rotation_dsp_test_ready(). */
-    if ((is_speaker_active || is_speaker_safe_active) &&
-        !platform_speaker_dsp_test_ready(adev)) {
-        ret = -EAGAIN;
+    /* TB-J716F DSP two-stage start.  The old gate refused here,
+     * before routing, whenever the protection path was not ready
+     * -- but the DSP firmware (PCM Source=DSP route) that would
+     * make it ready is only brought up by the routing below, so
+     * the refusal deadlocked every first play.  Now: fall through
+     * and build the speaker route (stage 1, select_devices below
+     * also arms pending), open the PCM, then enter silent warmup
+     * in out_write until platform_speaker_dsp_test_ready() passes
+     * with its conditions unchanged (all four CS35L41: PCM
+     * Source=DSP + DSP Booted + protection firmware +
+     * CSPL_STATE RUNNING + calibration written; no bypass, no
+     * gain/protection change).  ASP-active mode never arms and
+     * is unchanged.  Arming here (slot allocation) fails closed
+     * before anything is opened; the deadline itself restarts
+     * after PCM open in lenovo_dsp_warmup_begin_after_open(). */
+    if (out->usecase == USECASE_AUDIO_PLAYBACK_MMAP) {
+        /* MMAP playback bypasses out_write() (AudioFlinger writes
+         * the shared buffer directly), so silence cannot be
+         * substituted on that path.  Keep the refusal for MMAP
+         * speaker streams only; every PCM/compress stream uses
+         * the two-stage warmup below. */
+        if ((is_speaker_active || is_speaker_safe_active) &&
+            platform_speaker_dsp_path_active(adev) &&
+            !platform_speaker_dsp_test_ready(adev)) {
+            ret = -EAGAIN;
+            goto error_config;
+        }
+    } else if (lenovo_dsp_warmup_arm(out, true) != 0) {
+        ret = -ENOMEM;
         goto error_config;
     }
 #endif
@@ -4207,6 +4497,11 @@ int start_output_stream(struct stream_out *out)
         }
     }
 
+#ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
+    /* PCM/compress is open: (re)start the warmup deadline from
+     * here and kick the calibration worker (non-blocking). */
+    lenovo_dsp_warmup_begin_after_open(out);
+#endif
     if (ret == 0) {
         if (out->flags & (AUDIO_OUTPUT_FLAG_FAST | AUDIO_OUTPUT_FLAG_RAW))
             register_out_stream(out);
@@ -5888,6 +6183,9 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
     const size_t frames = (frame_size != 0) ? bytes / frame_size : bytes;
     struct audio_usecase *usecase = NULL;
     uint32_t compr_passthr = 0;
+#ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
+    bool dsp_warmup_timed_out = false;
+#endif
 
     ATRACE_BEGIN("out_write");
     lock_output_stream(out);
@@ -6027,6 +6325,56 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
                 &out->start_latency_ms, (systemTime(SYSTEM_TIME_MONOTONIC) - startNs) * 1e-6);
     }
 
+#ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
+    /* TB-J716F DSP warmup (stage 2): while pending and not ready,
+     * no real frame may reach the device.  PCM streams get zeroed
+     * frames through the exact existing write path below (the
+     * same memset idiom as out->muted), which keeps DAPM/PCM
+     * clocks fed so the DSP boots and calibration can finish;
+     * compress streams drop their bytes without touching the
+     * device.  Ready is re-checked on every buffer and the first
+     * ready buffer passes through untouched from that frame on.
+     * adev->lock is deliberately not taken here: the check and
+     * the (already kicked, at arm time) worker are async to this
+     * thread, so nothing waits on calibration in the hot path. */
+    {
+        int64_t dsp_since_ns = 0;
+
+        if (lenovo_dsp_warmup_pending_snapshot(out, &dsp_since_ns)) {
+            if (platform_speaker_dsp_test_ready(adev)) {
+                lenovo_dsp_warmup_clear_pending(out);
+            } else if (dsp_since_ns != 0 &&
+                       systemTime(SYSTEM_TIME_MONOTONIC) - dsp_since_ns >=
+                           (int64_t)LENOVO_DSP_WARMUP_TIMEOUT_MS * 1000000) {
+                ALOGE("%s: DSP warmup timed out after %d ms "
+                      "(usecase %d: %s, devices %#x): protection/"
+                      "calibration still not ready on all four "
+                      "CS35L41 (each needs PCM Source=DSP + DSP "
+                      "Booted + protection firmware + "
+                      "CSPL_STATE==0 + calibration DONE; per-amp "
+                      "blocker detail is logged by "
+                      "platform_speaker_dsp_test_ready).  Failing "
+                      "this write; standby cleanup below closes "
+                      "the device once and the next playback "
+                      "retries warmup from scratch.",
+                      __func__, LENOVO_DSP_WARMUP_TIMEOUT_MS,
+                      out->usecase, use_case_table[out->usecase],
+                      get_device_types(&out->device_list));
+                dsp_warmup_timed_out = true;
+                ret = -ETIMEDOUT;
+                lenovo_dsp_warmup_clear_pending(out);
+                goto exit;
+            } else if (is_offload_usecase(out->usecase)) {
+                update_frames_written(out, bytes);
+                pthread_mutex_unlock(&out->lock);
+                ATRACE_END();
+                return bytes;
+            } else {
+                memset((void *)buffer, 0, bytes);
+            }
+        }
+    }
+#endif
     if (adev->is_channel_status_set == false &&
             compare_device_type(&out->device_list,
                                 AUDIO_DEVICE_OUT_AUX_DIGITAL)) {
@@ -6299,6 +6647,17 @@ exit:
              }
              usleep((uint64_t)bytes * 1000000 / stream_size / srate);
         }
+#ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
+        if (dsp_warmup_timed_out) {
+            /* out_on_error() above already ran the single
+             * standby -> stop_output_stream cleanup (one
+             * pcm_close, usecase removed, warmup slot released);
+             * return the error instead of the usual byte count
+             * so AudioFlinger restarts from standby. */
+            ATRACE_END();
+            return ret;
+        }
+#endif
         if (audio_extn_passthru_is_passthrough_stream(out)) {
                 //ALOGE("%s: write error, ret = %zd", __func__, ret);
                 ATRACE_END();
@@ -8816,6 +9175,11 @@ void adev_close_output_stream(struct audio_hw_device *dev __unused,
     } else {
         ALOGW("%s, output stream already closed", __func__);
     }
+#ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
+    /* Defensive: standby above normally released the slot via
+     * stop_output_stream(); never let a key outlive free(). */
+    lenovo_dsp_warmup_release(out);
+#endif
     free(stream);
     pthread_mutex_unlock(&adev->lock);
     ALOGV("%s: exit", __func__);
