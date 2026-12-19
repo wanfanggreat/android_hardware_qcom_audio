@@ -1362,8 +1362,25 @@ static int send_app_type_cfg_for_device(struct audio_device *adev,
               __func__, app_type, acdb_dev_id, sample_rate, snd_device_be_idx);
     }
 
-    if(ctl)
-        mixer_ctl_set_array(ctl, app_type_cfg, len);
+    if (ctl) {
+        int set_ret = mixer_ctl_set_array(ctl, app_type_cfg, len);
+#ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
+        /* TB-J716F SPEAKER_SAFE ACDB diagnosis log point: the exact
+         * App Type Cfg values just written (the ALOGI lines above
+         * only print before the write and without the device name).
+         * Log-only; set_ret does not alter the rc flow below. */
+        if (snd_device == SND_DEVICE_OUT_SPEAKER ||
+            snd_device == SND_DEVICE_OUT_SPEAKER_SAFE) {
+            ALOGI("%s: TB-J716F diag: usecase(%d) snd_device(%s) "
+                  "acdb_dev_id(%d) app_type(%d) sample_rate(%d) "
+                  "snd_device_be_idx(%d) app_type_cfg_len(%d) "
+                  "written_ret(%d) ctl(%s)", __func__, usecase->id,
+                  platform_get_snd_device_name(snd_device), acdb_dev_id,
+                  app_type, sample_rate, snd_device_be_idx, len,
+                  set_ret, mixer_ctl_name);
+        }
+#endif
+    }
     rc = 0;
 exit_send_app_type_cfg:
     return rc;

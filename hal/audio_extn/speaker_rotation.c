@@ -78,6 +78,7 @@ static int last_written_degree = -1;
  * platform_init and lazily from the rotation-apply paths once the DSP
  * gate passes.  Never blocks the caller. */
 static void speaker_rotation_calib_kick(struct audio_device *adev);
+static void cirrus_stream_type_apply(struct audio_device *adev);
 
 /*
  * DSP-protection-firmware gate (problem 2), full DSP-path form.
@@ -632,6 +633,7 @@ static int speaker_rotation_apply_internal(struct audio_device *adev, bool force
 int speaker_rotation_set_gsensor(struct audio_device *adev, int gsensor_degree)
 {
     bool unchanged;
+    int ret;
 
     if (gsensor_to_cirrus_degree(gsensor_degree) < 0) {
         ALOGE("%s: unexpected gsensor_rotation of %d", __func__,
@@ -652,12 +654,17 @@ int speaker_rotation_set_gsensor(struct audio_device *adev, int gsensor_degree)
         ALOGV("%s: gsensor_rotation %d unchanged, re-checking route state",
               __func__, gsensor_degree);
 
-    return speaker_rotation_apply_internal(adev, false);
+    ret = speaker_rotation_apply_internal(adev, false);
+    cirrus_stream_type_apply(adev);
+    return ret;
 }
 
 int speaker_rotation_apply(struct audio_device *adev)
 {
-    return speaker_rotation_apply_internal(adev, true);
+    int ret = speaker_rotation_apply_internal(adev, true);
+
+    cirrus_stream_type_apply(adev);
+    return ret;
 }
 
 /*
@@ -1183,4 +1190,230 @@ int speaker_rotation_calib_init(struct audio_device *adev)
      * per-speaker outcomes are logged by the worker. */
     speaker_rotation_calib_kick(adev);
     return 0;
+}
+
+/*
+ * DSP test path: persist-property selection, safety gate and the
+ * stock cirrus_stream_type_set() Delta File selection.
+ *
+ * Selection property: "persist.vendor.audio.path" = "asp" (default,
+ * including unset) or "dsp".  platform_init reads it once at HAL
+ * start to choose mixer_paths.xml vs mixer_paths_dsp.xml, so a
+ * change takes effect after a reboot / audioserver restart and the
+ * ASP default is always the fallback.
+ */
+#define SPEAKER_AUDIO_PATH_PROP "persist.vendor.audio.path"
+
+bool speaker_rotation_dsp_test_selected(void)
+{
+    char value[PROPERTY_VALUE_MAX] = {0};
+
+    property_get(SPEAKER_AUDIO_PATH_PROP, value, "");
+    return strcmp(value, "dsp") == 0;
+}
+
+/* "SPKn <infix> CSPL_STATE" == 0 (kernel CSPL_ST_RUNNING) for one
+ * speaker.  CSPL_STATE is a 4-byte little/big-endian-agnostic zero
+ * when running: the kernel compares be32_to_cpu(state) against
+ * CSPL_ST_RUNNING (0), and every non-running state is non-zero, so
+ * the raw 32-bit word read here is zero exactly when running.  Like
+ * CH_BAL, every plausible control-name spelling is tried; a missing
+ * control or a failed read counts as "not running". */
+static bool spk_cspl_state_running(struct mixer *mixer, int spk)
+{
+    size_t i;
+
+    if (!mixer)
+        return false;
+    for (i = 0; i < sizeof(spk_ctl_infixes) / sizeof(spk_ctl_infixes[0]);
+         i++) {
+        char name[64];
+        struct mixer_ctl *ctl;
+        uint32_t state = 0xffffffffu;
+
+        snprintf(name, sizeof(name), "SPK%d %s CSPL_STATE", spk,
+                 spk_ctl_infixes[i]);
+        ctl = mixer_get_ctl_by_name(mixer, name);
+        if (!ctl)
+            continue;
+        if (mixer_ctl_get_array(ctl, &state, sizeof(state)) == 0)
+            return state == 0;
+        return false;
+    }
+    return false;
+}
+
+static bool calib_all_done(void)
+{
+    int spk;
+    bool all_done = true;
+
+    pthread_mutex_lock(&calib_lock);
+    for (spk = 1; spk <= SPEAKER_ROTATION_NUM_SPK; spk++) {
+        if (calib_spk_state[spk - 1] != CALIB_DONE)
+            all_done = false;
+    }
+    pthread_mutex_unlock(&calib_lock);
+    return all_done;
+}
+
+/* Rate-limited refusal logging for the DSP test gate (same pattern
+ * as the CH_BAL gate logs above): one line until the gate passes. */
+static bool dsp_test_blocked_logged = false;
+
+int speaker_rotation_dsp_test_ready(struct audio_device *adev)
+{
+    int spk;
+    const char *blocker = NULL;
+
+    if (!speaker_rotation_dsp_test_selected())
+        return 1;
+
+    /* The calibration worker can only progress while the DSP path
+     * comes up (DSP1 preload at route init); kick it without ever
+     * blocking the caller and without any sleep/polling here. */
+    if (adev)
+        speaker_rotation_calib_kick(adev);
+
+    if (!adev || !adev->mixer ||
+        !cirrus_all_dsp_path_ready(adev->mixer)) {
+        blocker = "DSP protection path not ready (need SPKn PCM "
+                  "Source=DSP, DSP Booted=1, DSP1 Firmware=protection)";
+    } else if (!calib_all_done()) {
+        blocker = "speaker calibration not complete (CAL_* not "
+                  "written for all four amplifiers yet)";
+    } else {
+        for (spk = 1; spk <= SPEAKER_ROTATION_NUM_SPK; spk++) {
+            if (!spk_cspl_state_running(adev->mixer, spk)) {
+                blocker = "CSPL_STATE not RUNNING (0) on all four "
+                          "amplifiers";
+                break;
+            }
+        }
+    }
+
+    if (blocker) {
+        bool already;
+
+        pthread_mutex_lock(&dsp_gate_log_lock);
+        already = dsp_test_blocked_logged;
+        dsp_test_blocked_logged = true;
+        pthread_mutex_unlock(&dsp_gate_log_lock);
+        if (!already)
+            ALOGE("%s: DSP test path blocked, speaker stays silent: "
+                  "%s.  No bypass: set persist.vendor.audio.path=asp "
+                  "and reboot to restore the ASP path.",
+                  __func__, blocker);
+        return 0;
+    }
+
+    pthread_mutex_lock(&dsp_gate_log_lock);
+    dsp_test_blocked_logged = false;
+    pthread_mutex_unlock(&dsp_gate_log_lock);
+    note_dsp_gate_passed();
+    return 1;
+}
+
+/*
+ * Stock cirrus_stream_type_set() Delta File selection.
+ *
+ * Stock (ZUI audio.primary.kona.so): out_set_parameters caches
+ * "streamtype" (music=0, ring=1, voicecall=2) and enable_snd_device
+ * calls cirrus_stream_type_set(adev, type) for speaker/handset
+ * routes, which applies an 8-entry CIRRUS_CALI audio-path table:
+ * for each SPKn, "SPKn Fast Use Case Delta File" plus "SPKn Fast
+ * Use Case Switch Enable".  The recovered tables select
+ * spk{n}_fast_switch1.txt for music/voicecall/default and
+ * spk{n}_fast_switch2.txt for ring.
+ *
+ * Only the Delta File half is applied here.  The Switch Enable
+ * values in the stock tables could not be recovered from the
+ * available static evidence (single-character strings absent from
+ * the stock string index; the original binary is not in the
+ * analysis repo), and writing Enable=1 makes the kernel download
+ * the delta file into the running protection DSP
+ * (cs35l41_do_fast_switch) -- a tuning change that must not be
+ * guessed.  Switch Enable is therefore left exactly as the mixer
+ * initial controls set it (0); selecting the Delta File while
+ * disabled only caches the kernel-side file index and is inert.
+ * CH_BAL handling above is untouched and independent.
+ */
+#define CIRRUS_STREAM_TYPE_MUSIC 0
+#define CIRRUS_STREAM_TYPE_RING 1
+#define CIRRUS_STREAM_TYPE_VOICE_CALL 2
+
+static int cached_stream_type = CIRRUS_STREAM_TYPE_MUSIC;
+static int last_stream_type_applied = -1;
+
+void speaker_rotation_set_stream_type(int stream_type)
+{
+    if (stream_type < CIRRUS_STREAM_TYPE_MUSIC ||
+        stream_type > CIRRUS_STREAM_TYPE_VOICE_CALL)
+        return;
+    pthread_mutex_lock(&rotation_lock);
+    cached_stream_type = stream_type;
+    pthread_mutex_unlock(&rotation_lock);
+}
+
+static void cirrus_stream_type_apply(struct audio_device *adev)
+{
+    int stream_type;
+    int spk;
+    const char *delta_suffix;
+    bool applied = true;
+
+    if (!adev || !adev->mixer)
+        return;
+    pthread_mutex_lock(&rotation_lock);
+    stream_type = cached_stream_type;
+    if (stream_type == last_stream_type_applied) {
+        pthread_mutex_unlock(&rotation_lock);
+        return;
+    }
+    pthread_mutex_unlock(&rotation_lock);
+
+    /* Same full-DSP-path gate as CH_BAL/calibration: in ASP mode
+     * (or before the firmware is up) this is a silent no-op and the
+     * selection is retried on the next route/start event. */
+    if (!cirrus_all_dsp_path_ready(adev->mixer))
+        return;
+
+    delta_suffix = (stream_type == CIRRUS_STREAM_TYPE_RING) ?
+                   "fast_switch2" : "fast_switch1";
+    for (spk = 1; spk <= SPEAKER_ROTATION_NUM_SPK; spk++) {
+        char ctl_name[48];
+        char delta_file[32];
+        struct mixer_ctl *ctl;
+        int ret;
+
+        snprintf(ctl_name, sizeof(ctl_name),
+                 "SPK%d Fast Use Case Delta File", spk);
+        snprintf(delta_file, sizeof(delta_file), "spk%d_%s.txt", spk,
+                 delta_suffix);
+        ctl = mixer_get_ctl_by_name(adev->mixer, ctl_name);
+        if (!ctl) {
+            ALOGW("%s: SPK%d: Fast Use Case Delta File control "
+                  "missing, deferring stream-type selection",
+                  __func__, spk);
+            applied = false;
+            break;
+        }
+        ret = mixer_ctl_set_enum_by_string(ctl, delta_file);
+        if (ret != 0) {
+            ALOGW("%s: SPK%d: selecting delta file %s failed (%d), "
+                  "deferring stream-type selection", __func__, spk,
+                  delta_file, ret);
+            applied = false;
+            break;
+        }
+    }
+    if (!applied)
+        return;
+
+    pthread_mutex_lock(&rotation_lock);
+    last_stream_type_applied = stream_type;
+    pthread_mutex_unlock(&rotation_lock);
+    ALOGI("%s: stream type %d: fast-switch delta files set to "
+          "spk{1..4}_%s.txt (Switch Enable untouched, see comment)",
+          __func__, stream_type, delta_suffix);
 }
