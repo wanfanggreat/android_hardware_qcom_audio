@@ -280,6 +280,7 @@ int platform_set_swap_channels(struct audio_device *adev, bool swap_channels);
  * "rotation"/"Swap channel" path above. */
 int platform_set_speaker_rotation(struct audio_device *adev, int gsensor_degree);
 int platform_apply_speaker_rotation(struct audio_device *adev);
+int platform_speaker_prot_calib_init(struct audio_device *adev);
 void platform_get_device_to_be_id_map(int **be_id_map, int *length);
 
 int platform_set_channel_allocation(void *platform, int channel_alloc);

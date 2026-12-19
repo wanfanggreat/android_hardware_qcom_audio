@@ -4027,6 +4027,14 @@ acdb_init_fail:
     /* Initialize keep alive for HDMI/loopback silence */
     audio_extn_keep_alive_init(adev);
 
+    /* Restore the stock Cirrus speaker-protection calibration hand-off
+     * (audio_extn_spkr_prot_calib_init equivalent): program CAL_R /
+     * CAL_STATUS / CAL_CHECKSUM / CAL_AMBIENT from
+     * /mnt/vendor/persist/audio/spk_{1..4}_{cal_r,ambient} when present.
+     * Non-fatal by design; see speaker_rotation.c.
+     */
+    platform_speaker_prot_calib_init(adev);
+
     platform_reset_edid_info(my_data);
     free(snd_card_name);
     return my_data;
@@ -12186,6 +12194,11 @@ int platform_set_speaker_rotation(struct audio_device *adev, int gsensor_degree)
 int platform_apply_speaker_rotation(struct audio_device *adev)
 {
     return speaker_rotation_apply(adev);
+}
+
+int platform_speaker_prot_calib_init(struct audio_device *adev)
+{
+    return speaker_rotation_calib_init(adev);
 }
 
 static struct amp_db_and_gain_table tbl_mapping[MAX_VOLUME_CAL_STEPS];

@@ -34,7 +34,9 @@
  * This module caches the current angle and programs the per-amplifier
  * CSPL CH_BAL coefficients ("SPK{n} DSP1X protection cd CH_BAL") so the
  * four speakers keep their left/right assignment relative to the user
- * in every panel orientation.
+ * in every panel orientation.  It also restores the stock Cirrus
+ * speaker-protection calibration hand-off (persist files ->
+ * CAL_R/CAL_STATUS/CAL_CHECKSUM/CAL_AMBIENT mixer controls).
  *
  * The standard "rotation" audio parameter and the platform
  * "Swap channel" path are intentionally untouched: CH_BAL handling is
@@ -54,5 +56,14 @@ int speaker_rotation_set_gsensor(struct audio_device *adev, int gsensor_degree);
  * the CH_BAL coefficients when the route/mode gates pass.
  */
 int speaker_rotation_apply(struct audio_device *adev);
+
+/* Stock audio_extn_spkr_prot_calib_init() equivalent: read the factory
+ * calibration values from /mnt/vendor/persist/audio/spk_{1..4}_cal_r and
+ * spk_{1..4}_ambient and write CAL_R/CAL_STATUS/CAL_CHECKSUM/CAL_AMBIENT
+ * to the four CS35L41 DSP protection controls.  Missing/invalid data is
+ * logged and skipped per speaker; never fatal, never generates data.
+ * Returns the number of speakers successfully calibrated (0..4).
+ */
+int speaker_rotation_calib_init(struct audio_device *adev);
 
 #endif /* SPEAKER_ROTATION_H */

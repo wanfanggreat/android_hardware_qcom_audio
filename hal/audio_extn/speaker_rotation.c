@@ -25,6 +25,8 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -389,4 +391,248 @@ int speaker_rotation_set_gsensor(struct audio_device *adev, int gsensor_degree)
 int speaker_rotation_apply(struct audio_device *adev)
 {
     return speaker_rotation_apply_internal(adev, true);
+}
+
+/*
+ * Cirrus speaker-protection calibration hand-off.
+ *
+ * Stock equivalent: audio_extn_spkr_prot_calib_init() (called from
+ * platform_init).  For each of the four CS35L41 amplifiers it reads the
+ * factory values from /mnt/vendor/persist/audio/spk_{1..4}_cal_r and
+ * spk_{1..4}_ambient (ASCII decimal text, see read_calibration_file())
+ * and programs the protection firmware coefficients:
+ *
+ *   CAL_R        = byte-swapped cal_r          (4-byte array write)
+ *   CAL_STATUS   = 0x01000000 (bytes 00 00 00 01, i.e. status "1")
+ *   CAL_CHECKSUM = byte-swapped (cal_r + 1)
+ *   CAL_AMBIENT  = byte-swapped ambient
+ *
+ * Byte swapping matches stock: the persist integers are stored as
+ * host-order values while the DSP coefficients are big-endian.
+ *
+ * Per-speaker gates mirror stock: the speaker is skipped when its
+ * "SPK{n} DSP1 Firmware" control does not exist (driver/firmware not
+ * loaded -- nothing to calibrate yet).  Unlike stock, all four CAL_*
+ * controls are resolved before anything is written and a missing one
+ * is retried (stock only retried CAL_R and dereferenced the others
+ * unchecked).  Missing/invalid persist data is logged with ALOGE and
+ * that speaker is skipped: no data is ever fabricated, no recalibration
+ * is triggered and nothing is written back to persist.
+ *
+ * Deliberately NOT restored here: the smartpa_cal calibration thread
+ * (libcirrusspkrprot, /dev/msm_cirrus_playback) and the
+ * spkr_prot_feature_init() library selection based on
+ * vendor_enhanced_info.  Whether the stock device actually loads
+ * libspkrprot.so or libcirrusspkrprot.so depends on
+ * ro.vendor.qti.va_aosp/va_odm.support at runtime, which static
+ * evidence cannot settle; touching that selection risks starting an
+ * unrelated calibration thread.  See audio_extn.c spkr_prot_feature_init().
+ */
+
+#define CALIB_RETRY_COUNT 10
+#define CALIB_RETRY_DELAY_US (100 * 1000)
+
+/* Stock audio_extn_read_from_file(): file must be 1..31 bytes, parsed
+ * with strtol(buf, &end, 0); no trailing characters allowed (a trailing
+ * newline therefore fails, exactly as on stock), errno must be zero.
+ */
+static int read_calibration_file(const char *path, uint32_t *out)
+{
+    char buf[32];
+    char *end = NULL;
+    long len;
+    long value;
+    FILE *fp;
+
+    fp = fopen(path, "rb");
+    if (!fp) {
+        ALOGE("%s: failed to open %s: %s", __func__, path, strerror(errno));
+        return -EINVAL;
+    }
+
+    if (fseek(fp, 0, SEEK_END) != 0 || (len = ftell(fp)) < 1 || len >= 0x20 ||
+        ferror(fp)) {
+        ALOGE("%s: %s file read error, length %ld", __func__, path, len);
+        fclose(fp);
+        return -EINVAL;
+    }
+
+    rewind(fp);
+    memset(buf, 0, sizeof(buf));
+    if (!fgets(buf, sizeof(buf), fp)) {
+        ALOGE("%s: %s fgets failed", __func__, path);
+        fclose(fp);
+        return -EINVAL;
+    }
+    fclose(fp);
+
+    errno = 0;
+    value = strtol(buf, &end, 0);
+    if (errno != 0 || end == buf || *end != '\0') {
+        ALOGE("%s: %s parse failure (strtol errno %d, trailing '%s')",
+              __func__, path, errno, end ? end : "(null)");
+        return -EINVAL;
+    }
+
+    ALOGI("%s: '%s': %s, strtol(): %lx", __func__, path, buf, value);
+    *out = (uint32_t)value;
+    return 0;
+}
+
+static uint32_t calib_bswap32(uint32_t value)
+{
+    return ((value & 0xff000000u) >> 24) | ((value & 0x00ff0000u) >> 8) |
+           ((value & 0x0000ff00u) << 8) | ((value & 0x000000ffu) << 24);
+}
+
+/* Write one 4-byte calibration coefficient.  The control must already
+ * be resolved by the caller.  @host_word is passed to
+ * mixer_ctl_set_array() by address exactly like stock, i.e. its
+ * little-endian memory bytes are sent (so a byte-swapped word sends the
+ * big-endian representation of the original value). */
+static int write_calibration_value(struct mixer_ctl *ctl, const char *ctl_name,
+                                   uint32_t host_word)
+{
+    unsigned char *bytes = (unsigned char *)&host_word;
+
+    if (mixer_ctl_set_array(ctl, &host_word, 4) < 0) {
+        ALOGE("%s: failed to set calibration via '%s'", __func__, ctl_name);
+        return -EIO;
+    }
+    ALOGI("%s: '%s' <= %02x %02x %02x %02x", __func__, ctl_name,
+          bytes[0], bytes[1], bytes[2], bytes[3]);
+    return 0;
+}
+
+/* Program CAL_R/CAL_STATUS/CAL_CHECKSUM/CAL_AMBIENT for one speaker on
+ * the given mixer handle.  Returns 0 on success, -ENOENT when a control
+ * is missing (caller may retry with a fresh mixer), -EIO on write error.
+ */
+static int write_speaker_calibration(struct mixer *mixer, int spk,
+                                     uint32_t cal_r, uint32_t ambient)
+{
+    static const char *const suffixes[] = {
+        "CAL_R", "CAL_STATUS", "CAL_CHECKSUM", "CAL_AMBIENT",
+    };
+    /* CAL_STATUS is written as the raw host-order word 0x01000000
+     * (sent bytes 00 00 00 01); the others are byte-swapped values.
+     * Values below are the exact 32-bit host words the stock code
+     * passes to mixer_ctl_set_array(). */
+    uint32_t words[4];
+    struct mixer_ctl *ctls[4];
+    char hit_names[4][64];
+    size_t i;
+
+    words[0] = calib_bswap32(cal_r);
+    words[1] = 0x01000000u;
+    words[2] = calib_bswap32(cal_r + 1);
+    words[3] = calib_bswap32(ambient);
+
+    for (i = 0; i < 4; i++) {
+        ctls[i] = find_spk_ctl(mixer, spk, suffixes[i],
+                               hit_names[i], sizeof(hit_names[i]));
+        if (!ctls[i]) {
+            ALOGW("%s: SPK%d %s control not found", __func__, spk, suffixes[i]);
+            return -ENOENT;
+        }
+        ALOGI("%s: SPK%d calibration control '%s' resolved as '%s'",
+              __func__, spk, suffixes[i], hit_names[i]);
+    }
+
+    for (i = 0; i < 4; i++) {
+        int ret = write_calibration_value(ctls[i], hit_names[i], words[i]);
+
+        if (ret < 0)
+            return ret;
+    }
+    return 0;
+}
+
+int speaker_rotation_calib_init(struct audio_device *adev)
+{
+    int calibrated = 0;
+    int spk;
+
+    for (spk = 1; spk <= SPEAKER_ROTATION_NUM_SPK; spk++) {
+        char fw_ctl_name[32];
+        char path[64];
+        uint32_t cal_r = 0;
+        uint32_t ambient = 0;
+        int ret;
+        int attempt;
+        bool done = false;
+
+        snprintf(fw_ctl_name, sizeof(fw_ctl_name), "SPK%d DSP1 Firmware", spk);
+        if (!mixer_get_ctl_by_name(adev->mixer, fw_ctl_name)) {
+            ALOGI("%s: SPK%d: '%s' control not found, skipping calibration",
+                  __func__, spk, fw_ctl_name);
+            continue;
+        }
+
+        snprintf(path, sizeof(path), "/mnt/vendor/persist/audio/spk_%d_cal_r",
+                 spk);
+        ret = read_calibration_file(path, &cal_r);
+        if (ret < 0) {
+            ALOGE("%s: SPK%d: no usable calibration data in %s, skipping "
+                  "speaker (no recalibration triggered)", __func__, spk, path);
+            continue;
+        }
+
+        snprintf(path, sizeof(path), "/mnt/vendor/persist/audio/spk_%d_ambient",
+                 spk);
+        ret = read_calibration_file(path, &ambient);
+        if (ret < 0) {
+            ALOGE("%s: SPK%d: no usable ambient data in %s, skipping speaker",
+                  __func__, spk, path);
+            continue;
+        }
+
+        if (cal_r == 0xffffffffu) {
+            /* cal_r + 1 (the CAL_CHECKSUM input) would wrap; stock
+             * treats the carry case as a load failure. */
+            ALOGE("%s: SPK%d: cal_r 0xffffffff is invalid, skipping speaker",
+                  __func__, spk);
+            continue;
+        }
+
+        for (attempt = 0; attempt < CALIB_RETRY_COUNT && !done; attempt++) {
+            struct mixer *mixer = adev->mixer;
+            bool local_mixer = false;
+
+            if (attempt > 0) {
+                usleep(CALIB_RETRY_DELAY_US);
+                mixer = mixer_open(adev->snd_card);
+                if (!mixer) {
+                    ALOGW("%s: SPK%d: mixer_open(%d) failed, retry %d",
+                          __func__, spk, adev->snd_card, attempt);
+                    continue;
+                }
+                local_mixer = true;
+            }
+
+            ret = write_speaker_calibration(mixer, spk, cal_r, ambient);
+            if (local_mixer)
+                mixer_close(mixer);
+
+            if (ret == 0) {
+                done = true;
+            } else if (ret != -ENOENT) {
+                break;
+            }
+        }
+
+        if (!done) {
+            ALOGE("%s: SPK%d: failed to load speaker calibration (ret %d)",
+                  __func__, spk, ret);
+            continue;
+        }
+
+        calibrated++;
+        ALOGI("%s: SPK%d calibration loaded (ambient %u)", __func__, spk,
+              ambient);
+    }
+
+    ALOGI("%s: Cirrus speaker calibration loaded for %d/%d speakers",
+          __func__, calibrated, SPEAKER_ROTATION_NUM_SPK);
+    return calibrated;
 }
