@@ -5467,7 +5467,6 @@ int platform_send_audio_calibration(void *platform, struct audio_usecase *usecas
     int sample_rate = DEFAULT_OUTPUT_SAMPLING_RATE;
     struct audio_backend_cfg backend_cfg = {0};
     bool is_bus_dev_usecase = false;
-    int cal_ret = 0;
 
     if (voice_is_in_call_or_call_screen(my_data->adev))
         is_incall_rec_usecase = voice_is_in_call_rec_stream(usecase->stream.in);
@@ -5571,31 +5570,33 @@ int platform_send_audio_calibration(void *platform, struct audio_usecase *usecas
             acdb_dev_type = ACDB_DEV_TYPE_IN;
 
         if (my_data->acdb_send_audio_cal_v4) {
-            cal_ret = my_data->acdb_send_audio_cal_v4(acdb_dev_id, acdb_dev_type,
+            my_data->acdb_send_audio_cal_v4(acdb_dev_id, acdb_dev_type,
                                             app_type, sample_rate, i,
                                             backend_cfg.sample_rate);
         } else if (my_data->acdb_send_audio_cal_v3) {
-            cal_ret = my_data->acdb_send_audio_cal_v3(acdb_dev_id, acdb_dev_type,
+            my_data->acdb_send_audio_cal_v3(acdb_dev_id, acdb_dev_type,
                                             app_type, sample_rate, i);
         } else if (my_data->acdb_send_audio_cal) {
-            cal_ret = my_data->acdb_send_audio_cal(acdb_dev_id, acdb_dev_type, app_type,
+            my_data->acdb_send_audio_cal(acdb_dev_id, acdb_dev_type, app_type,
                                          sample_rate);
         }
 #ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
         /* TB-J716F SPEAKER_SAFE ACDB diagnosis log point: record
-         * the exact calibration request identity and the loader
-         * return for speaker routes (AFE port / topology ID are
-         * internal to libacdbloader and are not available at this
-         * call site).  Log-only; cal_ret does not alter flow. */
+         * the exact calibration request identity for speaker
+         * routes.  The libacdbloader send APIs return void
+         * (hal/acdb.h acdb_send_audio_cal{,_v3,_v4}_t typedefs), so
+         * there is no loader return value to log here; AFE port /
+         * topology ID are likewise internal to libacdbloader and
+         * are not available at this call site.  Log-only. */
         if (new_snd_device[i] == SND_DEVICE_OUT_SPEAKER ||
             new_snd_device[i] == SND_DEVICE_OUT_SPEAKER_SAFE) {
             ALOGI("%s: TB-J716F diag: snd_device(%d: %s) acdb_id(%d) "
                   "app_type(%d) sample_rate(%d) backend_sample_rate(%d) "
-                  "split_idx(%d) acdb_send_ret(%d)", __func__,
-                  new_snd_device[i],
+                  "split_idx(%d) acdb_send_api(void) acdb_dev_type(%d)",
+                  __func__, new_snd_device[i],
                   platform_get_snd_device_name(new_snd_device[i]),
                   acdb_dev_id, app_type, sample_rate,
-                  backend_cfg.sample_rate, i, cal_ret);
+                  backend_cfg.sample_rate, i, acdb_dev_type);
         }
 #endif
     }
