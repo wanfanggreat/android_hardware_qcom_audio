@@ -703,16 +703,17 @@ int speaker_rotation_apply(struct audio_device *adev)
  *   PENDING -> DONE:     all four CAL_* controls written.
  *   PENDING -> PENDING:  transient/not-ready - DSP path gate fails,
  *                        calibration file temporarily unavailable
- *                        (fopen fails, empty file, short read), or
+ *                        (fopen fails, empty file, short read),
  *                        CAL_* controls not yet created (firmware not
- *                        loaded).  Retried only when a later existing
- *                        event kicks the worker again.
+ *                        loaded), or a CAL_* write fails with -EIO
+ *                        (transient, e.g. the DSP path collapsing
+ *                        mid-write).  Retried only when a later
+ *                        existing event kicks the worker again.
  *   PENDING -> GAVE_UP:  confirmed bad data (content present but
  *                        malformed or numerically invalid: length
  *                        >32, strtol trailing characters / no digits /
  *                        range error, value outside int32,
- *                        0xffffffff sentinel) or an unrecoverable write
- *                        error after the controls resolved.  Re-reading
+ *                        0xffffffff sentinel).  Re-reading
  *                        the same persist files cannot succeed, so
  *                        these speakers are not retried until HAL
  *                        restart, exactly as stock read them once.
@@ -849,7 +850,9 @@ static int write_calibration_value(struct mixer_ctl *ctl, const char *ctl_name,
  * write.  Returns 0 on success, -ENOENT when a control is missing
  * (not yet created by the firmware: the caller retries only inside
  * its bounded budget and otherwise keeps CALIB_PENDING; this is never
- * counted as a data-format error), -EIO on write error. */
+ * counted as a data-format error), -EIO on write error (transient,
+ * e.g. the DSP path collapsing mid-write: the caller keeps
+ * CALIB_PENDING and retries on the next kick, never GAVE_UP). */
 static int write_speaker_calibration(struct mixer *mixer, int spk,
                                      uint32_t cal_r, uint32_t ambient)
 {
@@ -935,7 +938,7 @@ static void *speaker_calib_thread(void *arg)
         int ret;
         int attempt;
         bool done = false;
-        bool gave_up = false;
+        bool write_eio = false;
         bool ctl_not_created = false;
 
         pthread_mutex_lock(&calib_lock);
@@ -1029,7 +1032,7 @@ static void *speaker_calib_thread(void *arg)
          * above: it covers a fresh mixer_open transient and CAL_*
          * controls still being created by a just-booted firmware. */
         for (attempt = 0; attempt < CALIB_POLL_ATTEMPTS && !done &&
-             !gave_up; attempt++) {
+             !write_eio; attempt++) {
             struct mixer *mixer;
             bool last_attempt = attempt == CALIB_POLL_ATTEMPTS - 1;
 
@@ -1068,7 +1071,15 @@ static void *speaker_calib_thread(void *arg)
                 if (!last_attempt)
                     usleep(CALIB_POLL_DELAY_US);
             } else {
-                gave_up = true;
+                /* -EIO from a CAL_* write: transient (e.g. the DSP
+                 * path collapsing between this attempt's gate
+                 * re-validation and the write, or a mixer hiccup),
+                 * not confirmed bad data.  Stop this run here and
+                 * keep CALIB_PENDING below; the next DSP-ready
+                 * route/start/rotation kick retries the speaker.
+                 * Any already-written controls are simply rewritten
+                 * with the same values on that retry. */
+                write_eio = true;
             }
         }
 
@@ -1078,22 +1089,21 @@ static void *speaker_calib_thread(void *arg)
             calibrated++;
             ALOGI("%s: SPK%d calibration loaded (ambient %u)", __func__, spk,
                   ambient);
-        } else if (gave_up) {
-            /* PENDING -> GAVE_UP: a resolved control rejected the
-             * write (unrecoverable within this run); not retried
-             * until HAL restart. */
-            ALOGE("%s: SPK%d: failed to load speaker calibration (ret %d)",
-                  __func__, spk, ret);
-            calib_set_spk_state(spk, CALIB_GAVE_UP);
         } else {
-            /* PENDING -> PENDING: gate collapsed mid-run, or the CAL_*
+            /* PENDING -> PENDING: gate collapsed mid-run, the CAL_*
              * controls / a fresh mixer were not ready within this
-             * run's bounded budget.  Not a format error.  A later
-             * DSP-ready apply event lazily kicks a new worker run. */
+             * run's bounded budget, or a CAL_* write returned -EIO
+             * (transient, see above).  None of these is a format
+             * error and none permanently gives up: a later DSP-ready
+             * apply event lazily kicks a new worker run. */
             if (ctl_not_created)
                 ALOGW("%s: SPK%d: CAL_* controls not yet created; "
                       "speaker stays pending, will retry on the next "
                       "kick", __func__, spk);
+            if (write_eio)
+                ALOGW("%s: SPK%d: calibration write failed transiently "
+                      "(ret %d); speaker stays pending, will retry on "
+                      "the next kick", __func__, spk, ret);
             calib_set_spk_state(spk, CALIB_PENDING);
         }
     }
