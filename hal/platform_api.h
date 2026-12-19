@@ -286,6 +286,12 @@ int platform_apply_speaker_rotation(struct audio_device *adev);
 int platform_speaker_prot_calib_init(struct audio_device *adev);
 /* DSP test-path selection/safety gate and stock streamtype cache;
  * thin wrappers around speaker_rotation.c, same build gating. */
+/* 1 == DSP mixer variant is the active (actually loaded) path,
+ * 0 == ASP active; see speaker_rotation_dsp_path_active(). */
+int platform_speaker_dsp_path_active(struct audio_device *adev);
+/* Non-blocking kick of the speaker calibration worker (no-op in
+ * ASP); see speaker_rotation_kick_calibration(). */
+void platform_speaker_kick_calibration(struct audio_device *adev);
 int platform_speaker_dsp_test_ready(struct audio_device *adev);
 void platform_speaker_set_stream_type(int stream_type);
 #endif
