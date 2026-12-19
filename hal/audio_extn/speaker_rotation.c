@@ -126,6 +126,8 @@ static bool cirrus_all_dsp_booted(struct mixer *mixer)
 static pthread_mutex_t dsp_gate_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool dsp_not_booted_logged = false;
 static bool ch_bal_miss_logged = false;
+static bool ch_bal_write_failed_logged = false;
+static bool ch_bal_mixer_open_failed_logged = false;
 
 static void log_dsp_not_booted_once(const char *what)
 {
@@ -166,7 +168,35 @@ static void note_ch_bal_written(void)
 {
     pthread_mutex_lock(&dsp_gate_log_lock);
     ch_bal_miss_logged = false;
+    ch_bal_write_failed_logged = false;
+    ch_bal_mixer_open_failed_logged = false;
     pthread_mutex_unlock(&dsp_gate_log_lock);
+}
+
+static void log_ch_bal_write_failed_once(int spk)
+{
+    bool already;
+
+    pthread_mutex_lock(&dsp_gate_log_lock);
+    already = ch_bal_write_failed_logged;
+    ch_bal_write_failed_logged = true;
+    pthread_mutex_unlock(&dsp_gate_log_lock);
+    if (!already)
+        ALOGE("%s: failed to set CH_BAL on SPK%d (deferring until the "
+              "next successful CH_BAL write)", __func__, spk);
+}
+
+static void log_ch_bal_mixer_open_failed_once(int snd_card, int degree)
+{
+    bool already;
+
+    pthread_mutex_lock(&dsp_gate_log_lock);
+    already = ch_bal_mixer_open_failed_logged;
+    ch_bal_mixer_open_failed_logged = true;
+    pthread_mutex_unlock(&dsp_gate_log_lock);
+    if (!already)
+        ALOGW("%s: mixer_open(%d) failed, deferring CH_BAL degree %d "
+              "to the next event", __func__, snd_card, degree);
 }
 
 /* CH_BAL lookup cache, guarded by ch_bal_lock.  Two parts:
@@ -338,7 +368,7 @@ static int write_ch_bal_on_mixer(struct mixer *mixer, int degree)
         unsigned char buf[4] = { row[spk - 1], 0, 0, 0 };
 
         if (mixer_ctl_set_array(ctls[spk - 1], buf, 4) < 0) {
-            ALOGE("%s: failed to set CH_BAL on SPK%d", __func__, spk);
+            log_ch_bal_write_failed_once(spk);
             return -EIO;
         }
     }
@@ -371,13 +401,23 @@ static int cirrus_swap_rotate_degree_set(struct audio_device *adev, int degree)
     note_dsp_gate_passed();
 
     pthread_mutex_lock(&ch_bal_lock);
-    mixer = (ch_bal_mixer && ch_bal_mixer_card == adev->snd_card) ?
-            ch_bal_mixer : adev->mixer;
+    /* Sound-card change: close the stale cached handle first instead
+     * of merely ignoring it, so it can neither leak nor be silently
+     * overwritten at the fresh-handle assignment below. */
+    if (ch_bal_mixer && ch_bal_mixer_card != adev->snd_card)
+        ch_bal_cache_invalidate_locked();
+    mixer = ch_bal_mixer ? ch_bal_mixer : adev->mixer;
     ret = write_ch_bal_on_mixer(mixer, degree);
     if (ret == -ENOENT && mixer == adev->mixer) {
         struct mixer *fresh = mixer_open(adev->snd_card);
 
         if (fresh) {
+            /* ch_bal_mixer is NULL here (a live cached handle would
+             * have been selected above, after the card check), but
+             * invalidate defensively so no assignment path can ever
+             * overwrite an unclosed handle. */
+            if (ch_bal_mixer)
+                ch_bal_cache_invalidate_locked();
             ch_bal_mixer = fresh;
             ch_bal_mixer_card = adev->snd_card;
             memset(ch_bal_hit_valid, 0, sizeof(ch_bal_hit_valid));
@@ -385,9 +425,7 @@ static int cirrus_swap_rotate_degree_set(struct audio_device *adev, int degree)
             if (ret != 0)
                 ch_bal_cache_invalidate_locked();
         } else {
-            ALOGW("%s: mixer_open(%d) failed, deferring CH_BAL "
-                  "degree %d to the next event", __func__,
-                  adev->snd_card, degree);
+            log_ch_bal_mixer_open_failed_once(adev->snd_card, degree);
         }
     } else if (ret == -ENOENT || ret == -EIO) {
         ch_bal_cache_invalidate_locked();
