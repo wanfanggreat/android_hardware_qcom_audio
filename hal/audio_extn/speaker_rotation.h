@@ -24,6 +24,8 @@
 #ifndef SPEAKER_ROTATION_H
 #define SPEAKER_ROTATION_H
 
+#include <stdbool.h>
+
 #include "audio_hw.h"
 
 /*
@@ -71,5 +73,38 @@ int speaker_rotation_apply(struct audio_device *adev);
  * or nothing pending); outcomes are logged by the worker.
  */
 int speaker_rotation_calib_init(struct audio_device *adev);
+
+/*
+ * DSP test-path selection (TB-J716F, stock-parity experiment path).
+ *
+ * The property "persist.vendor.audio.path" selects which mixer_paths
+ * variant platform_init() loads at HAL start: unset / "asp" (default)
+ * loads the stock chain ending in mixer_paths.xml (PCM Source=ASP
+ * passthrough); "dsp" loads mixer_paths_dsp.xml instead (PCM
+ * Source=DSP).  The property is consulted once per HAL start, so a
+ * change takes effect after a reboot (or audioserver restart).
+ */
+bool speaker_rotation_dsp_test_selected(void);
+
+/* Safety gate for the DSP test path.  Returns 1 when speaker output
+ * may proceed: immediately when the DSP test path is not selected
+ * (ASP default, zero behaviour change), or when it is selected and
+ * the protection path is fully ready on all four amplifiers --
+ * SPKn PCM Source=DSP, SPKn DSP Booted=1, SPKn DSP1
+ * Firmware=protection, CSPL_STATE==0 (CSPL_ST_RUNNING), and the
+ * calibration worker has completed (CAL_* written) for every
+ * speaker.  Otherwise kicks the calibration worker, logs the refusal
+ * once, and returns 0 so the caller keeps the speaker silent.  There
+ * is deliberately no bypass: protection/calibration failures stay
+ * silent in DSP test mode; recovery is the ASP property + reboot.
+ */
+int speaker_rotation_dsp_test_ready(struct audio_device *adev);
+
+/* Cache the stock "streamtype" classification (0=music, 1=ring,
+ * 2=voicecall) from out_set_parameters, mirroring stock
+ * cirrus_stream_type_set() selection.  Applied (Delta File choice
+ * only) on the next speaker route/start once the DSP path is ready.
+ */
+void speaker_rotation_set_stream_type(int stream_type);
 
 #endif /* SPEAKER_ROTATION_H */

@@ -284,6 +284,10 @@ int platform_set_swap_channels(struct audio_device *adev, bool swap_channels);
 int platform_set_speaker_rotation(struct audio_device *adev, int gsensor_degree);
 int platform_apply_speaker_rotation(struct audio_device *adev);
 int platform_speaker_prot_calib_init(struct audio_device *adev);
+/* DSP test-path selection/safety gate and stock streamtype cache;
+ * thin wrappers around speaker_rotation.c, same build gating. */
+int platform_speaker_dsp_test_ready(struct audio_device *adev);
+void platform_speaker_set_stream_type(int stream_type);
 #endif
 void platform_get_device_to_be_id_map(int **be_id_map, int *length);
 

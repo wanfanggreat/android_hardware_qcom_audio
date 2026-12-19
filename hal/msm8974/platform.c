@@ -3462,6 +3462,32 @@ void *platform_init(struct audio_device *adev)
          * done to preserve backward compatibility but not mandatory as
          * long as the mixer files are named as per above assumption.
         */
+#ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
+        /* TB-J716F DSP test path: persist.vendor.audio.path=dsp
+         * selects the DSP mixer variant (SPK1..4 PCM Source=DSP in
+         * speaker/speaker-mono) installed next to the default ASP
+         * mixer_paths.xml.  Read once here at HAL start, so a
+         * change takes effect after reboot / audioserver restart;
+         * unset/"asp" (and any resolve failure) keeps the stock
+         * chain below byte-for-byte.  On success the resolved DSP
+         * path stays in mixer_xml_file and the chain is skipped;
+         * the shared load tail below handles it exactly once.  See
+         * speaker_rotation.c. */
+        if (speaker_rotation_dsp_test_selected()) {
+            strlcpy(mixer_xml_file, "mixer_paths_dsp.xml",
+                    sizeof(mixer_xml_file));
+            if (audio_extn_utils_resolve_config_file(mixer_xml_file)) {
+                ALOGI("%s: persist.vendor.audio.path=dsp, loading "
+                      "DSP mixer file: %s", __func__, mixer_xml_file);
+            } else {
+                ALOGW("%s: DSP mixer selected but "
+                      "mixer_paths_dsp.xml not found, falling back "
+                      "to the default mixer chain", __func__);
+                memset(mixer_xml_file, 0, sizeof(mixer_xml_file));
+            }
+        }
+#endif
+        if (mixer_xml_file[0] == '\0') {
         snprintf(mixer_xml_file, sizeof(mixer_xml_file), "%s_%s_%s.xml",
                          MIXER_XML_BASE_STRING, snd_split_handle->snd_card,
                          snd_split_handle->form_factor);
@@ -3483,6 +3509,7 @@ void *platform_init(struct audio_device *adev)
             }
         }
 
+        }
         ALOGD("%s: Loading mixer file: %s", __func__, mixer_xml_file);
         if (audio_extn_read_xml(adev, adev->snd_card, mixer_xml_file,
             get_xml_file_path(MIXER_XML_PATH_AUXPCM_NAME)) == -ENOSYS) {
@@ -5363,6 +5390,7 @@ int platform_send_audio_calibration(void *platform, struct audio_usecase *usecas
     int sample_rate = DEFAULT_OUTPUT_SAMPLING_RATE;
     struct audio_backend_cfg backend_cfg = {0};
     bool is_bus_dev_usecase = false;
+    int cal_ret = 0;
 
     if (voice_is_in_call_or_call_screen(my_data->adev))
         is_incall_rec_usecase = voice_is_in_call_rec_stream(usecase->stream.in);
@@ -5466,16 +5494,33 @@ int platform_send_audio_calibration(void *platform, struct audio_usecase *usecas
             acdb_dev_type = ACDB_DEV_TYPE_IN;
 
         if (my_data->acdb_send_audio_cal_v4) {
-            my_data->acdb_send_audio_cal_v4(acdb_dev_id, acdb_dev_type,
+            cal_ret = my_data->acdb_send_audio_cal_v4(acdb_dev_id, acdb_dev_type,
                                             app_type, sample_rate, i,
                                             backend_cfg.sample_rate);
         } else if (my_data->acdb_send_audio_cal_v3) {
-            my_data->acdb_send_audio_cal_v3(acdb_dev_id, acdb_dev_type,
+            cal_ret = my_data->acdb_send_audio_cal_v3(acdb_dev_id, acdb_dev_type,
                                             app_type, sample_rate, i);
         } else if (my_data->acdb_send_audio_cal) {
-            my_data->acdb_send_audio_cal(acdb_dev_id, acdb_dev_type, app_type,
+            cal_ret = my_data->acdb_send_audio_cal(acdb_dev_id, acdb_dev_type, app_type,
                                          sample_rate);
         }
+#ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
+        /* TB-J716F SPEAKER_SAFE ACDB diagnosis log point: record
+         * the exact calibration request identity and the loader
+         * return for speaker routes (AFE port / topology ID are
+         * internal to libacdbloader and are not available at this
+         * call site).  Log-only; cal_ret does not alter flow. */
+        if (new_snd_device[i] == SND_DEVICE_OUT_SPEAKER ||
+            new_snd_device[i] == SND_DEVICE_OUT_SPEAKER_SAFE) {
+            ALOGI("%s: TB-J716F diag: snd_device(%d: %s) acdb_id(%d) "
+                  "app_type(%d) sample_rate(%d) backend_sample_rate(%d) "
+                  "split_idx(%d) acdb_send_ret(%d)", __func__,
+                  new_snd_device[i],
+                  platform_get_snd_device_name(new_snd_device[i]),
+                  acdb_dev_id, app_type, sample_rate,
+                  backend_cfg.sample_rate, i, cal_ret);
+        }
+#endif
     }
 
     return 0;
@@ -12206,6 +12251,16 @@ int platform_apply_speaker_rotation(struct audio_device *adev)
 int platform_speaker_prot_calib_init(struct audio_device *adev)
 {
     return speaker_rotation_calib_init(adev);
+}
+
+int platform_speaker_dsp_test_ready(struct audio_device *adev)
+{
+    return speaker_rotation_dsp_test_ready(adev);
+}
+
+void platform_speaker_set_stream_type(int stream_type)
+{
+    speaker_rotation_set_stream_type(stream_type);
 }
 #endif
 

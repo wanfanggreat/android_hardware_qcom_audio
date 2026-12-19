@@ -3857,6 +3857,25 @@ int start_output_stream(struct stream_out *out)
     bool is_speaker_safe_active = compare_device_type(&out->device_list,
                                                       AUDIO_DEVICE_OUT_SPEAKER_SAFE);
 
+#ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
+    /* TB-J716F DSP test-mode safety gate: with
+     * persist.vendor.audio.path=dsp, speaker/SPEAKER_SAFE output is
+     * refused (-EAGAIN, before routing or PCM open, so the speaker
+     * stays silent and AudioFlinger simply retries on the next
+     * write) until the protection path is ready on all four CS35L41
+     * amplifiers (PCM Source=DSP + DSP Booted + protection firmware
+     * + CSPL_STATE RUNNING + calibration written).  ASP mode (the
+     * default) returns ready immediately and changes nothing.  The
+     * refusal is logged (rate-limited) and the calibration worker
+     * is kicked inside the gate; there is no bypass.  See
+     * speaker_rotation_dsp_test_ready(). */
+    if ((is_speaker_active || is_speaker_safe_active) &&
+        !platform_speaker_dsp_test_ready(adev)) {
+        ret = -EAGAIN;
+        goto error_config;
+    }
+#endif
+
     if (CARD_STATUS_OFFLINE == out->card_status ||
         CARD_STATUS_OFFLINE == adev->card_status) {
         ALOGW("out->card_status or adev->card_status offline, try again");
@@ -5131,6 +5150,43 @@ static int out_set_parameters(struct audio_stream *stream, const char *kvpairs)
                                                           &out->app_type_cfg);
         pthread_mutex_unlock(&out->lock);
     }
+
+#ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
+    /* Stock parity (cirrus_stream_type_set): cache the stream type
+     * classification (music=0, ring=1, voicecall=2) for the Cirrus
+     * fast-switch delta selection applied on speaker routes.  The
+     * vendor.audio.debug.streamtype property, when set, overrides
+     * the kvpair value as in stock.  Playback streams only; input
+     * stream parameters are untouched. */
+    err = str_parms_get_str(parms, "streamtype", value, sizeof(value));
+    {
+        char debug_type[PROPERTY_VALUE_MAX] = {0};
+        const char *type_str = (err >= 0) ? value : NULL;
+        int stream_type = -1;
+
+        property_get("vendor.audio.debug.streamtype", debug_type, "");
+        if (debug_type[0] != '\0')
+            type_str = debug_type;
+        if (type_str) {
+            if (strcmp(type_str, "music") == 0)
+                stream_type = 0;
+            else if (strcmp(type_str, "ring") == 0)
+                stream_type = 1;
+            else if (strcmp(type_str, "voicecall") == 0)
+                stream_type = 2;
+            else {
+                int prop_int = atoi(type_str);
+                if (prop_int >= 0 && prop_int <= 2)
+                    stream_type = prop_int;
+            }
+        }
+        if (stream_type >= 0) {
+            platform_speaker_set_stream_type(stream_type);
+            ALOGD("%s: cirrus streamtype %d (%s)", __func__,
+                  stream_type, type_str);
+        }
+    }
+#endif
 
     //suspend, resume handling block
     //remove QOS only if vendor.audio.hal.dynamic.qos.config.supported is set to true
