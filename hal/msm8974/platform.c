@@ -42,7 +42,9 @@
 #include <unistd.h>
 #include "platform.h"
 #include "audio_extn.h"
+#ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
 #include "speaker_rotation.h"
+#endif
 #include "acdb.h"
 #include "voice_extn.h"
 #include "edid.h"
@@ -4027,13 +4029,15 @@ acdb_init_fail:
     /* Initialize keep alive for HDMI/loopback silence */
     audio_extn_keep_alive_init(adev);
 
+#ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
     /* Restore the stock Cirrus speaker-protection calibration hand-off
-     * (audio_extn_spkr_prot_calib_init equivalent): program CAL_R /
-     * CAL_STATUS / CAL_CHECKSUM / CAL_AMBIENT from
-     * /mnt/vendor/persist/audio/spk_{1..4}_{cal_r,ambient} when present.
-     * Non-fatal by design; see speaker_rotation.c.
+     * (audio_extn_spkr_prot_calib_init equivalent): kick the background
+     * worker that programs CAL_R / CAL_STATUS / CAL_CHECKSUM /
+     * CAL_AMBIENT from /mnt/vendor/persist/audio/spk_{1..4}_{cal_r,
+     * ambient} when present.  platform_init never waits for it.
      */
     platform_speaker_prot_calib_init(adev);
+#endif
 
     platform_reset_edid_info(my_data);
     free(snd_card_name);
@@ -6778,6 +6782,7 @@ snd_device_t platform_get_output_snd_device(void *platform, struct stream_out *o
         ALOGE("%s: Unknown device(s) %#x", __func__, get_device_types(&devices));
     }
 exit:
+#ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
     /* Stock parity: re-apply the cached four-speaker CH_BAL degree
      * whenever a speaker route is selected (mode/route gates and
      * de-duplication live in speaker_rotation.c).
@@ -6785,6 +6790,7 @@ exit:
     if (snd_device == SND_DEVICE_OUT_SPEAKER ||
         snd_device == SND_DEVICE_OUT_SPEAKER_SAFE)
         platform_apply_speaker_rotation(adev);
+#endif
     ALOGV("%s: exit: snd_device(%s)", __func__, device_table[snd_device]);
     return snd_device;
 }
@@ -12181,6 +12187,7 @@ int platform_set_swap_channels(struct audio_device *adev, bool swap_channels)
     return 0;
 }
 
+#ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
 /* Lenovo four-speaker CH_BAL rotation: thin platform wrappers around
  * hal/audio_extn/speaker_rotation.c.  Kept separate from
  * platform_set_swap_channels() above so the standard "rotation" /
@@ -12200,6 +12207,7 @@ int platform_speaker_prot_calib_init(struct audio_device *adev)
 {
     return speaker_rotation_calib_init(adev);
 }
+#endif
 
 static struct amp_db_and_gain_table tbl_mapping[MAX_VOLUME_CAL_STEPS];
 static int num_gain_tbl_entry = 0;

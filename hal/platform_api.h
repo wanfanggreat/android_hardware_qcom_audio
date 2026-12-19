@@ -275,12 +275,16 @@ void platform_set_echo_reference(struct audio_device *adev, bool enable,
                                  struct listnode *out_devices);
 int platform_check_and_set_swap_lr_channels(struct audio_device *adev, bool swap_channels);
 int platform_set_swap_channels(struct audio_device *adev, bool swap_channels);
+#ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
 /* Lenovo four-speaker (CS35L41 CH_BAL) rotation support; see
  * hal/audio_extn/speaker_rotation.h.  Independent of the standard
- * "rotation"/"Swap channel" path above. */
+ * "rotation"/"Swap channel" path above.  Only built when the
+ * qtiaudio/feature_lenovo_cirrus_speakers soong config is set (see
+ * hal/Android.bp); other devices see no declaration at all. */
 int platform_set_speaker_rotation(struct audio_device *adev, int gsensor_degree);
 int platform_apply_speaker_rotation(struct audio_device *adev);
 int platform_speaker_prot_calib_init(struct audio_device *adev);
+#endif
 void platform_get_device_to_be_id_map(int **be_id_map, int *length);
 
 int platform_set_channel_allocation(void *platform, int channel_alloc);
