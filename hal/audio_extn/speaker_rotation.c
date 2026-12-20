@@ -336,6 +336,22 @@ static int dsp_debug_resume_ack_ms = 5;
  * bits -- the existing runtime worker confirmation path remains
  * the only DONE source. */
 static bool dsp_debug_calib_preload = false;
+/* R4.6 P4 delta-init effective switch (default off = R4.5
+ * behaviour: cirrus_stream_type_apply() stays Booted-gated and
+ * Delta-only, Switch Enable is deliberately never written).
+ * When on, speaker_rotation_apply_cirrus_stream_type() restores
+ * the stock two-table write (default Enable=0 reset, then type
+ * table Enable=1) from the enable_snd_device hook. */
+static bool dsp_debug_delta_init = false;
+static bool dsp_debug_is_delta_init(void)
+{
+    bool v;
+
+    pthread_mutex_lock(&dsp_path_lock);
+    v = dsp_debug_delta_init;
+    pthread_mutex_unlock(&dsp_path_lock);
+    return v;
+}
 static bool dsp_debug_is_calib_preload(void)
 {
     bool v;
@@ -2169,6 +2185,7 @@ void speaker_rotation_init_dsp_path(void)
     dsp_debug_rate_prewrite = 1;
     dsp_debug_resume_ack_ms = 5;
     dsp_debug_calib_preload = false;
+    dsp_debug_delta_init = false;
     for (i = 0; i < SPEAKER_ROTATION_NUM_SPK; i++) {
         calib_preload_done[i] = false;
         calib_preload_cal_r[i] = 0;
@@ -2694,6 +2711,18 @@ static void cirrus_stream_type_apply(struct audio_device *adev)
 
     if (!adev || !adev->mixer)
         return;
+    /* R4.6 P4: with delta-init effective, the stock-ordered
+     * two-table write is owned by the enable_snd_device hook
+     * (speaker_rotation_apply_cirrus_stream_type() below, before
+     * audio_route_apply -- exactly where stock calls
+     * cirrus_stream_type_set).  This rotation/gsensor-path apply
+     * must not re-assert it: that would download mid-stream on
+     * panel rotation and double the 0->1 edge per stream open.
+     * Every stream open still re-asserts via enable_snd_device,
+     * so the last_stream_type_applied dedup below is dropped
+     * only in delta mode (it is retained verbatim when off). */
+    if (dsp_debug_is_delta_init())
+        return;
     pthread_mutex_lock(&rotation_lock);
     stream_type = cached_stream_type;
     if (stream_type == last_stream_type_applied) {
@@ -2749,4 +2778,139 @@ static void cirrus_stream_type_apply(struct audio_device *adev)
     ALOGI("%s: stream type %d: fast-switch delta files set to "
           "spk{1..4}_%s.txt (Switch Enable untouched, see comment)",
           __func__, stream_type, delta_suffix);
+}
+
+/*
+ * R4.6 P4 delta init (experiment-gated, default off).
+ *
+ * Stock (ZUI15) enable_snd_device() calls cirrus_stream_type_set()
+ * for speaker/handset routes (streamtype < 3) BEFORE
+ * audio_route_apply_and_update_path(), writing two 8-entry tables
+ * with no DSP-state gate: first the default table (per SPKn:
+ * Delta File=spk{n}_fast_switch1.txt, Switch Enable=0 reset),
+ * then the type table (music/voice_call -> fs1, ring -> fs2,
+ * Switch Enable=1).  The kernel downloads the delta file only on
+ * the Enable 0->nonzero edge (en_put), writing
+ * CSPL_UPDATE_PARAMS_CONFIG + CSPL_COMMAND=UPDATE_PARAM for the
+ * index cached by the preceding Delta File write -- so Delta
+ * MUST land before Enable for every speaker, and the
+ * default-table Enable=0 write is what re-arms the edge on every
+ * stream open.  The Enable byte values are the P2-derived tables
+ * (default=0, type=1, high-confidence exclusion inference);
+ * direct byte verification against the stock binary was not
+ * available at implementation time.
+ *
+ * This function is that write, called from enable_snd_device()
+ * (audio_hw.c, ordinary branch, after island/power handling and
+ * before audio_route_apply_and_update_path) via
+ * platform_speaker_apply_cirrus_stream_type().  It is a strict
+ * no-op when delta-init is not effective: Switch Enable is then
+ * still never written anywhere, exactly as in R4.5.  When
+ * effective there are deliberately no Booted/PCM-Source gates
+ * (cold open must write before the firmware boots; the kernel
+ * fs_running_gate=0 switch pushed alongside is what lets the
+ * Enable edge download once firmware memory exists).  The
+ * active-path (DSP mixer loaded) and failed-closed debug-props
+ * gates still apply: delta init is a DSP-path experiment and
+ * must never run mixed with a closed safety gate.
+ */
+static int cirrus_delta_write_one(struct mixer *mixer, int spk,
+                                  const char *delta_file, int enable)
+{
+    char ctl_name[48];
+    struct mixer_ctl *ctl;
+    int ret;
+    int readback = -1;
+
+    snprintf(ctl_name, sizeof(ctl_name),
+             "SPK%d Fast Use Case Delta File", spk);
+    ctl = mixer_get_ctl_by_name(mixer, ctl_name);
+    if (!ctl) {
+        ALOGW("%s: DSPDBG delta SPK%d Delta File control missing "
+              "(file %s enable %d not written)", __func__, spk,
+              delta_file, enable);
+        return -ENOENT;
+    }
+    ret = mixer_ctl_set_enum_by_string(ctl, delta_file);
+    ALOGI("%s: DSPDBG delta SPK%d Delta File=%s ret=%d", __func__,
+          spk, delta_file, ret);
+    if (ret != 0)
+        return ret;
+
+    /* Delta is cached kernel-side by the write above; the Enable
+     * write is the download trigger (0->1 edge).  Always written
+     * after Delta for this speaker. */
+    ret = spk_ctl_int_write(mixer, spk,
+                            "Fast Use Case Switch Enable", enable);
+    if (spk_ctl_int_read(mixer, spk, "Fast Use Case Switch Enable",
+                         &readback) < 0)
+        readback = -1;
+    ALOGI("%s: DSPDBG delta SPK%d Switch Enable=%d ret=%d "
+          "readback=%d", __func__, spk, enable, ret, readback);
+    if (ret != 0)
+        return ret;
+    return (readback == enable) ? 0 : -EIO;
+}
+
+void speaker_rotation_apply_cirrus_stream_type(struct audio_device *adev)
+{
+    int stream_type;
+    const char *type_suffix;
+    bool props_failed;
+    int spk;
+    int failures = 0;
+
+    if (!adev || !adev->mixer)
+        return;
+    if (!dsp_debug_is_delta_init())
+        return;
+    if (!dsp_path_is_active_dsp())
+        return;
+    pthread_mutex_lock(&dsp_path_lock);
+    props_failed = dsp_debug_props_failed;
+    pthread_mutex_unlock(&dsp_path_lock);
+    if (props_failed) {
+        ALOGW("%s: DSPDBG delta init skipped, debug props failed "
+              "closed (gate shut)", __func__);
+        return;
+    }
+
+    pthread_mutex_lock(&rotation_lock);
+    stream_type = cached_stream_type;
+    pthread_mutex_unlock(&rotation_lock);
+    if (stream_type < CIRRUS_STREAM_TYPE_MUSIC ||
+        stream_type > CIRRUS_STREAM_TYPE_VOICE_CALL)
+        return;
+
+    type_suffix = (stream_type == CIRRUS_STREAM_TYPE_RING) ?
+                  "fast_switch2" : "fast_switch1";
+
+    /* (a) stock default table: Delta=fs1, Enable=0 (re-arms the
+     * 0->1 download edge for every stream open). */
+    for (spk = 1; spk <= SPEAKER_ROTATION_NUM_SPK; spk++) {
+        char delta_file[32];
+
+        snprintf(delta_file, sizeof(delta_file), "spk%d_fast_switch1.txt",
+                 spk);
+        if (cirrus_delta_write_one(adev->mixer, spk, delta_file, 0) != 0)
+            failures++;
+    }
+    /* (b) stock type table: Delta=fs1 (music/voice_call) or fs2
+     * (ring), Enable=1 (0->1 edge downloads the file cached by
+     * the Delta write immediately above, per speaker). */
+    for (spk = 1; spk <= SPEAKER_ROTATION_NUM_SPK; spk++) {
+        char delta_file[32];
+
+        snprintf(delta_file, sizeof(delta_file), "spk%d_%s.txt", spk,
+                 type_suffix);
+        if (cirrus_delta_write_one(adev->mixer, spk, delta_file, 1) != 0)
+            failures++;
+    }
+
+    pthread_mutex_lock(&rotation_lock);
+    last_stream_type_applied = stream_type;
+    pthread_mutex_unlock(&rotation_lock);
+    ALOGI("%s: DSPDBG delta init stream_type=%d default(fs1,0)+"
+          "type(%s,1) writes done, failures=%d", __func__,
+          stream_type, type_suffix, failures);
 }

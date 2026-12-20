@@ -12359,6 +12359,11 @@ void platform_speaker_set_stream_type(int stream_type)
 {
     speaker_rotation_set_stream_type(stream_type);
 }
+
+void platform_speaker_apply_cirrus_stream_type(struct audio_device *adev)
+{
+    speaker_rotation_apply_cirrus_stream_type(adev);
+}
 #endif
 
 static struct amp_db_and_gain_table tbl_mapping[MAX_VOLUME_CAL_STEPS];

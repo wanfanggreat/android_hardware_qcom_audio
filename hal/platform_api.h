@@ -297,6 +297,9 @@ int platform_speaker_dsp_test_ready(struct audio_device *adev);
  * timeout log (see speaker_rotation_log_dsp_state_snapshot). */
 void platform_speaker_log_dsp_state_snapshot(struct audio_device *adev);
 void platform_speaker_set_stream_type(int stream_type);
+/* R4.6 P4: stock cirrus_stream_type_set() two-table delta write
+ * from enable_snd_device(); no-op unless delta-init effective. */
+void platform_speaker_apply_cirrus_stream_type(struct audio_device *adev);
 #endif
 void platform_get_device_to_be_id_map(int **be_id_map, int *length);
 

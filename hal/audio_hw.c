@@ -1418,6 +1418,18 @@ int enable_snd_device(struct audio_device *adev,
                    __func__, device_name);
         }
 
+#ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
+        /* R4.6 P4, stock position: cirrus_stream_type_set() runs
+         * here -- after device log/island handling, before
+         * audio_route_apply_and_update_path() below -- for
+         * speaker/handset routes.  Strict no-op unless the
+         * delta-init experiment switch is effective (Switch
+         * Enable then still never written; R4.5 behaviour). */
+        if (strstr(device_name, "speaker") != NULL ||
+            strcmp(device_name, "handset") == 0)
+            platform_speaker_apply_cirrus_stream_type(adev);
+#endif
+
         if (SND_DEVICE_OUT_BT_A2DP == snd_device) {
 
             struct audio_usecase *usecase;
@@ -5448,7 +5460,7 @@ static int out_set_parameters(struct audio_stream *stream, const char *kvpairs)
 
 #ifdef LENOVO_CIRRUS_SPEAKERS_ENABLED
     /* Stock parity (cirrus_stream_type_set): cache the stream type
-     * classification (music=0, ring=1, voicecall=2) for the Cirrus
+     * classification (music=0, ring=1, voice_call=2) for the Cirrus
      * fast-switch delta selection applied on speaker routes.  The
      * vendor.audio.debug.streamtype property, when set, overrides
      * the kvpair value as in stock.  Playback streams only; input
@@ -5467,7 +5479,8 @@ static int out_set_parameters(struct audio_stream *stream, const char *kvpairs)
                 stream_type = 0;
             else if (strcmp(type_str, "ring") == 0)
                 stream_type = 1;
-            else if (strcmp(type_str, "voicecall") == 0)
+            else if (strcmp(type_str, "voice_call") == 0 ||
+                     strcmp(type_str, "voicecall") == 0)
                 stream_type = 2;
             else {
                 int prop_int = atoi(type_str);

@@ -157,10 +157,22 @@ int speaker_rotation_apply_dsp_debug_props(struct audio_device *adev,
                                            int force_defaults);
 
 /* Cache the stock "streamtype" classification (0=music, 1=ring,
- * 2=voicecall) from out_set_parameters, mirroring stock
+ * 2=voice_call) from out_set_parameters, mirroring stock
  * cirrus_stream_type_set() selection.  Applied (Delta File choice
  * only) on the next speaker route/start once the DSP path is ready.
  */
 void speaker_rotation_set_stream_type(int stream_type);
+
+/* R4.6 P4 delta init, stock cirrus_stream_type_set() hook: called
+ * from enable_snd_device() (ordinary branch, before
+ * audio_route_apply) for speaker/handset devices.  Strict no-op
+ * unless the effective delta_init experiment switch is on; when
+ * on, writes the stock two tables per speaker (default:
+ * Delta=spk{n}_fast_switch1.txt + Switch Enable=0; type table:
+ * Delta=fs1 for music/voice_call, fs2 for ring, Switch
+ * Enable=1), Delta always before Enable, with no Booted/PCM-
+ * Source gate.  When off, Switch Enable is never written
+ * anywhere (exact R4.5 behaviour). */
+void speaker_rotation_apply_cirrus_stream_type(struct audio_device *adev);
 
 #endif /* SPEAKER_ROTATION_H */
