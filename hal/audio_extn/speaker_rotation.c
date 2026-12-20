@@ -325,6 +325,27 @@ static bool dsp_debug_props_applied = false;
 static bool dsp_debug_props_failed = false;
 static int dsp_debug_rate_prewrite = 1;
 static int dsp_debug_resume_ack_ms = 5;
+/* R4.6 P6 effective experiment vector (declared here so the
+ * init reset above the apply function can clear it). */
+struct dsp_debug_effective {
+    int w1;
+    int calib;
+    int delta;
+    int none;
+    int poll;
+    int rate;
+    int ack;
+    int gate;
+};
+
+static const struct dsp_debug_effective dsp_debug_defaults = {
+    1, 0, 0, 0, 0, 1, 5, 1
+};
+static struct dsp_debug_effective dsp_debug_effective_vec = {
+    1, 0, 0, 0, 0, 1, 5, 1
+};
+static char dsp_debug_exp_group[16] = "none";
+
 /* R4.6 P3 calib preload effective switch (default off = R4.5
  * behaviour).  Written only by the DSP debug apply at init (under
  * dsp_path_lock); the preload kick reads it through the helper
@@ -2186,6 +2207,9 @@ void speaker_rotation_init_dsp_path(void)
     dsp_debug_resume_ack_ms = 5;
     dsp_debug_calib_preload = false;
     dsp_debug_delta_init = false;
+    dsp_debug_effective_vec = dsp_debug_defaults;
+    snprintf(dsp_debug_exp_group, sizeof(dsp_debug_exp_group), "%s",
+             "none");
     for (i = 0; i < SPEAKER_ROTATION_NUM_SPK; i++) {
         calib_preload_done[i] = false;
         calib_preload_cal_r[i] = 0;
@@ -2213,57 +2237,191 @@ void speaker_rotation_init_dsp_path(void)
           value[0] != '\0' ? value : "(unset)");
 }
 
-/* One round of DSP debug-prop application to all four amps with
- * readback; returns the per-amp failure mask (bit i = SPK{i+1}). */
-static int dsp_debug_apply_round(struct mixer *mixer, int rate, int ack)
+/* R4.6 experiment-group selection (P6).  Effective vector computed
+ * once at init apply: defaults first, then the exp_group vector
+ * (every group: rate=1, ack=20, poll=1), then any individually
+ * set persist.vendor.dsp.* prop overrides its switch.  All props
+ * unset reproduces the exact R4.5 defaults {w1=1, calib=0,
+ * delta=0, none=0, poll=0, rate=1, ack=5, gate=1}. */
+static void dsp_debug_group_vector(const char *group,
+                                   struct dsp_debug_effective *eff)
 {
+    *eff = dsp_debug_defaults;
+    if (!strcmp(group, "G0")) {
+        eff->poll = 1; eff->ack = 20;
+    } else if (!strcmp(group, "G1")) {
+        eff->w1 = 0; eff->poll = 1; eff->ack = 20;
+    } else if (!strcmp(group, "G2")) {
+        eff->calib = 1; eff->poll = 1; eff->ack = 20;
+    } else if (!strcmp(group, "G3")) {
+        eff->delta = 1; eff->poll = 1; eff->ack = 20; eff->gate = 0;
+    } else if (!strcmp(group, "G4")) {
+        eff->calib = 1; eff->delta = 1; eff->poll = 1; eff->ack = 20;
+        eff->gate = 0;
+    } else if (!strcmp(group, "G5")) {
+        eff->w1 = 0; eff->calib = 1; eff->delta = 1; eff->poll = 1;
+        eff->ack = 20; eff->gate = 0;
+    } else if (!strcmp(group, "G6")) {
+        eff->w1 = 0; eff->calib = 1; eff->delta = 1; eff->none = 1;
+        eff->poll = 1; eff->ack = 20; eff->gate = 0;
+    }
+    /* rate stays 1 in every group (already the default). */
+}
+
+static bool dsp_debug_group_valid(const char *group)
+{
+    int i;
+    char want[4];
+
+    if (!group[0])
+        return true; /* unset */
+    for (i = 0; i <= 6; i++) {
+        snprintf(want, sizeof(want), "G%d", i);
+        if (!strcmp(group, want))
+            return true;
+    }
+    return false;
+}
+
+/* Parse one individually-set bool prop ("0"/"1"); empty means
+ * unset (keep the group/default value).  Returns false and sets
+ * *invalid on any other content. */
+static bool dsp_debug_parse_override(const char *raw, int current,
+                                     int *out, bool *invalid)
+{
+    if (!raw[0]) {
+        *out = current;
+        return false;
+    }
+    if (!strcmp(raw, "0")) {
+        *out = 0;
+        return true;
+    }
+    if (!strcmp(raw, "1")) {
+        *out = 1;
+        return true;
+    }
+    *invalid = true;
+    *out = current;
+    return false;
+}
+
+static void dsp_debug_store_effective(
+        const struct dsp_debug_effective *eff, bool failed,
+        const char *group)
+{
+    pthread_mutex_lock(&dsp_path_lock);
+    dsp_debug_effective_vec = *eff;
+    snprintf(dsp_debug_exp_group, sizeof(dsp_debug_exp_group), "%s",
+             group);
+    dsp_debug_rate_prewrite = eff->rate;
+    dsp_debug_resume_ack_ms = eff->ack;
+    dsp_debug_calib_preload = eff->calib != 0;
+    dsp_debug_delta_init = eff->delta != 0;
+    dsp_debug_props_applied = true;
+    dsp_debug_props_failed = failed;
+    pthread_mutex_unlock(&dsp_path_lock);
+}
+
+/* One round of DSP debug-switch application to all four amps with
+ * readback; returns the per-amp failure mask (bit i = SPK{i+1}).
+ * Kernel control names are the exact mixer names shared with the
+ * kernel-side switches (bool On/Off style like Rate Prewrite,
+ * written/read as 0/1 ints exactly as that control is). */
+static int dsp_debug_apply_round(struct mixer *mixer,
+                                 const struct dsp_debug_effective *eff)
+{
+    /* Suffixes parallel to values[] below. */
+    static const char *const switches[] = {
+        "DSP Debug W1 Prewrite",
+        "DSP Debug None Handshake",
+        "DSP Debug State Poll",
+        "DSP Debug Fs Running Gate",
+        "DSP Debug Rate Prewrite",
+    };
     int failed = 0;
     int spk;
+    int values[5];
+
+    values[0] = eff->w1;
+    values[1] = eff->none;
+    values[2] = eff->poll;
+    values[3] = eff->gate;
+    values[4] = eff->rate;
 
     if (!mixer)
         return 0xf;
     for (spk = 1; spk <= SPEAKER_ROTATION_NUM_SPK; spk++) {
         int v = -1;
+        bool ok = true;
+        size_t i;
 
-        if (spk_ctl_int_write(mixer, spk, "DSP Debug Rate Prewrite",
-                              rate) < 0 ||
-            spk_ctl_int_read(mixer, spk, "DSP Debug Rate Prewrite",
-                             &v) < 0 || v != rate ||
-            spk_ctl_int_write(mixer, spk, "DSP Debug Resume Ack Ms",
-                              ack) < 0 ||
-            spk_ctl_int_read(mixer, spk, "DSP Debug Resume Ack Ms",
-                             &v) < 0 || v != ack) {
+        for (i = 0; i < sizeof(switches) / sizeof(switches[0]); i++) {
+            if (spk_ctl_int_write(mixer, spk, switches[i],
+                                  values[i]) < 0 ||
+                spk_ctl_int_read(mixer, spk, switches[i],
+                                 &v) < 0 || v != values[i]) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok &&
+            (spk_ctl_int_write(mixer, spk, "DSP Debug Resume Ack Ms",
+                               eff->ack) < 0 ||
+             spk_ctl_int_read(mixer, spk, "DSP Debug Resume Ack Ms",
+                              &v) < 0 || v != eff->ack))
+            ok = false;
+
+        if (!ok) {
             failed |= 1 << (spk - 1);
-            ALOGW("%s: DSPDBG SPK%d apply failed (rate=%d ack=%d)",
-                  __func__, spk, rate, ack);
+            ALOGW("%s: DSPDBG SPK%d apply failed (w1=%d none=%d "
+                  "poll=%d gate=%d rate=%d ack=%d)", __func__, spk,
+                  eff->w1, eff->none, eff->poll, eff->gate, eff->rate,
+                  eff->ack);
+        } else {
+            ALOGI("%s: DSPDBG SPK%d push ok w1=%d none=%d poll=%d "
+                  "gate=%d rate=%d ack=%d", __func__, spk, eff->w1,
+                  eff->none, eff->poll, eff->gate, eff->rate, eff->ack);
         }
     }
     return failed;
 }
 
 /*
- * Read persist.vendor.dsp.rate_prewrite (0/1, default 1) and
- * persist.vendor.dsp.resume_ack_ms (5/20, default 5) once, then
- * push the validated pair to all four amps' kernel controls
- * with readback.  Called from platform_init after the DSP mixer
- * file resolved and before audio_route_init applies the Preload
- * switch (the first DSP power-up), so the values are in effect
- * before the first wm_halo_event of this HAL incarnation.
- * force_defaults=1 re-pushes (1,5) on the ASP fallback path.
+ * Read the R4.6 experiment props once, compute the effective
+ * vector (defaults -> exp_group -> individual overrides), then
+ * push ALL kernel switches (W1/None/StatePoll/FsRunningGate/
+ * RatePrewrite/ResumeAckMs) to all four amps with readback.
+ * Called from platform_init after the DSP mixer file resolved
+ * and before audio_route_init applies the Preload switch (the
+ * first DSP power-up), so the values are in effect before the
+ * first wm_halo_event of this HAL incarnation.
+ * force_defaults=1 re-pushes the default vector on the ASP
+ * fallback path.
  *
- * Consistency policy: any amp failing set/readback makes the
- * whole round fall back to defaults on all four amps; if that
- * also fails, dsp_debug_props_failed closes the DSP gate (the
- * amps must never run mixed experiment configuration).  Returns
- * 0 on clean apply, -EIO when the effective config fell back or
- * failed closed (experiment group invalid either way).
+ * Consistency policy (R4.5 mechanism preserved): any amp failing
+ * set/readback re-pushes the EFFECTIVE vector once on all amps;
+ * if that also fails the round falls back to defaults on all
+ * amps (no mixed configuration ever runs); if the defaults round
+ * also fails, dsp_debug_props_failed closes the DSP gate.
+ * Returns 0 on clean effective apply, -EIO when the effective
+ * config fell back, failed closed, or a raw prop value was
+ * invalid (experiment group invalid either way).
  */
 int speaker_rotation_apply_dsp_debug_props(struct audio_device *adev,
                                            int force_defaults)
 {
+    char raw_group[PROPERTY_VALUE_MAX] = {0};
+    char raw_w1[PROPERTY_VALUE_MAX] = {0};
+    char raw_calib[PROPERTY_VALUE_MAX] = {0};
+    char raw_delta[PROPERTY_VALUE_MAX] = {0};
+    char raw_none[PROPERTY_VALUE_MAX] = {0};
+    char raw_poll[PROPERTY_VALUE_MAX] = {0};
+    char raw_gate[PROPERTY_VALUE_MAX] = {0};
     char raw_rate[PROPERTY_VALUE_MAX] = {0};
     char raw_ack[PROPERTY_VALUE_MAX] = {0};
-    int rate = 1, ack = 5;
+    struct dsp_debug_effective eff;
+    const char *group_for_log;
     bool invalid = false;
     int failed_mask;
     struct mixer *mixer;
@@ -2280,23 +2438,43 @@ int speaker_rotation_apply_dsp_debug_props(struct audio_device *adev,
     pthread_mutex_unlock(&dsp_path_lock);
 
     if (force_defaults) {
-        snprintf(raw_rate, sizeof(raw_rate), "default");
-        snprintf(raw_ack, sizeof(raw_ack), "default");
+        dsp_debug_group_vector("", &eff);
+        group_for_log = "default";
     } else {
+        property_get("persist.vendor.dsp.exp_group", raw_group, "");
+        property_get("persist.vendor.dsp.w1", raw_w1, "");
+        property_get("persist.vendor.dsp.calib_preload", raw_calib, "");
+        property_get("persist.vendor.dsp.delta_init", raw_delta, "");
+        property_get("persist.vendor.dsp.none_handshake", raw_none, "");
+        property_get("persist.vendor.dsp.state_poll", raw_poll, "");
+        property_get("persist.vendor.dsp.fs_running_gate", raw_gate, "");
         property_get("persist.vendor.dsp.rate_prewrite", raw_rate, "1");
         property_get("persist.vendor.dsp.resume_ack_ms", raw_ack, "5");
+
+        if (!dsp_debug_group_valid(raw_group))
+            invalid = true;
+        dsp_debug_group_vector(raw_group, &eff);
+        group_for_log = raw_group[0] ? raw_group : "none";
+
+        dsp_debug_parse_override(raw_w1, eff.w1, &eff.w1, &invalid);
+        dsp_debug_parse_override(raw_calib, eff.calib, &eff.calib,
+                                 &invalid);
+        dsp_debug_parse_override(raw_delta, eff.delta, &eff.delta,
+                                 &invalid);
+        dsp_debug_parse_override(raw_none, eff.none, &eff.none,
+                                 &invalid);
+        dsp_debug_parse_override(raw_poll, eff.poll, &eff.poll,
+                                 &invalid);
+        dsp_debug_parse_override(raw_gate, eff.gate, &eff.gate,
+                                 &invalid);
         if (!strcmp(raw_rate, "0"))
-            rate = 0;
+            eff.rate = 0;
         else if (strcmp(raw_rate, "1"))
             invalid = true;
         if (!strcmp(raw_ack, "20"))
-            ack = 20;
+            eff.ack = 20;
         else if (strcmp(raw_ack, "5"))
             invalid = true;
-        if (invalid) {
-            rate = 1;
-            ack = 5;
-        }
     }
 
     mixer = adev->mixer;
@@ -2304,12 +2482,12 @@ int speaker_rotation_apply_dsp_debug_props(struct audio_device *adev,
         mixer = mixer_open(adev->snd_card);
         own_mixer = mixer != NULL;
     }
-    failed_mask = dsp_debug_apply_round(mixer, rate, ack);
+    failed_mask = dsp_debug_apply_round(mixer, &eff);
     if (failed_mask != 0 && !own_mixer) {
         struct mixer *fresh = mixer_open(adev->snd_card);
 
         if (fresh) {
-            failed_mask = dsp_debug_apply_round(fresh, rate, ack);
+            failed_mask = dsp_debug_apply_round(fresh, &eff);
             if (own_mixer)
                 mixer_close(mixer);
             mixer = fresh;
@@ -2318,26 +2496,24 @@ int speaker_rotation_apply_dsp_debug_props(struct audio_device *adev,
     }
 
     if (failed_mask == 0) {
-        pthread_mutex_lock(&dsp_path_lock);
-        dsp_debug_props_applied = true;
-        dsp_debug_props_failed = false;
-        dsp_debug_rate_prewrite = rate;
-        dsp_debug_resume_ack_ms = ack;
-        pthread_mutex_unlock(&dsp_path_lock);
+        dsp_debug_store_effective(&eff, false, group_for_log);
         if (invalid)
-            ALOGW("%s: DSPDBG props INVALID raw_rate=\"%s\" "
-                  "raw_ack=\"%s\" effective defaults "
-                  "group=A-default(exp-invalid)",
-                  __func__, raw_rate, raw_ack);
+            ALOGW("%s: DSPDBG exp_group=%s effective w1=%d calib=%d "
+                  "delta=%d none=%d poll=%d rate=%d ack=%d gate=%d "
+                  "INVALID raw_group=\"%s\" raw_w1=\"%s\" "
+                  "raw_calib=\"%s\" raw_delta=\"%s\" raw_none=\"%s\" "
+                  "raw_poll=\"%s\" raw_gate=\"%s\" raw_rate=\"%s\" "
+                  "raw_ack=\"%s\"", __func__, group_for_log, eff.w1,
+                  eff.calib, eff.delta, eff.none, eff.poll, eff.rate,
+                  eff.ack, eff.gate, raw_group, raw_w1, raw_calib,
+                  raw_delta, raw_none, raw_poll, raw_gate, raw_rate,
+                  raw_ack);
         else
-            ALOGI("%s: DSPDBG props applied group=%c rate_prewrite=%d "
-                  "resume_ack_ms=%d raw_rate=\"%s\" raw_ack=\"%s\" "
-                  "spk_mask=0xf",
-                  __func__,
-                  (rate == 1 && ack == 5) ? 'A' :
-                  (rate == 0 && ack == 5) ? 'B' :
-                  (rate == 1) ? 'C' : 'D',
-                  rate, ack, raw_rate, raw_ack);
+            ALOGI("%s: DSPDBG exp_group=%s effective w1=%d calib=%d "
+                  "delta=%d none=%d poll=%d rate=%d ack=%d gate=%d "
+                  "spk_mask=0xf", __func__, group_for_log, eff.w1,
+                  eff.calib, eff.delta, eff.none, eff.poll, eff.rate,
+                  eff.ack, eff.gate);
         /* R4.6 P3: kick the calib preload (no-op unless the
          * effective calib_preload switch is on).  This is the
          * last point before audio_route_init applies the Preload
@@ -2349,24 +2525,43 @@ int speaker_rotation_apply_dsp_debug_props(struct audio_device *adev,
         return invalid ? -EIO : 0;
     }
 
-    /* Phase 2: defaults on ALL amps (no mixed configuration). */
-    int first_failed_mask = failed_mask;
-    failed_mask = dsp_debug_apply_round(mixer, 1, 5);
-    pthread_mutex_lock(&dsp_path_lock);
-    dsp_debug_props_applied = true;
-    dsp_debug_rate_prewrite = 1;
-    dsp_debug_resume_ack_ms = 5;
-    dsp_debug_props_failed = failed_mask != 0;
-    pthread_mutex_unlock(&dsp_path_lock);
+    /* Phase 2: re-push the EFFECTIVE vector once on all amps. */
+    {
+        int first_failed_mask = failed_mask;
+
+        failed_mask = dsp_debug_apply_round(mixer, &eff);
+        if (failed_mask == 0) {
+            dsp_debug_store_effective(&eff, false, group_for_log);
+            ALOGI("%s: DSPDBG exp_group=%s effective w1=%d calib=%d "
+                  "delta=%d none=%d poll=%d rate=%d ack=%d gate=%d "
+                  "repush-effective-ok first_failed_mask=0x%x",
+                  __func__, group_for_log, eff.w1, eff.calib, eff.delta,
+                  eff.none, eff.poll, eff.rate, eff.ack, eff.gate,
+                  first_failed_mask);
+            speaker_rotation_calib_preload_kick(adev);
+            if (own_mixer)
+                mixer_close(mixer);
+            return invalid ? -EIO : 0;
+        }
+        ALOGW("%s: DSPDBG effective repush failed first=0x%x "
+              "second=0x%x; falling back to defaults on all amps",
+              __func__, first_failed_mask, failed_mask);
+    }
+
+    /* Phase 3: defaults on ALL amps (no mixed configuration). */
+    failed_mask = dsp_debug_apply_round(mixer, &dsp_debug_defaults);
+    dsp_debug_store_effective(&dsp_debug_defaults, failed_mask != 0,
+                              "default");
     if (failed_mask == 0) {
-        ALOGE("%s: DSPDBG props FALLBACK-TO-DEFAULT "
-              "group=A-default(exp-invalid) failed_mask=0x%x "
-              "reason=apply-or-readback-failed",
-              __func__, failed_mask);
+        ALOGE("%s: DSPDBG props FALLBACK-TO-DEFAULT exp_group=none "
+              "effective w1=1 calib=0 delta=0 none=0 poll=0 rate=1 "
+              "ack=5 gate=1 failed_mask=0x%x "
+              "reason=apply-or-readback-failed", __func__, failed_mask);
     } else {
-        ALOGE("%s: DSPDBG props FAILED-DISABLED failed_mask=0x%x "
-              "gate=closed",
-              __func__, failed_mask);
+        ALOGE("%s: DSPDBG props FAILED-DISABLED exp_group=none "
+              "effective w1=1 calib=0 delta=0 none=0 poll=0 rate=1 "
+              "ack=5 gate=1 failed_mask=0x%x gate=closed", __func__,
+              failed_mask);
     }
     if (own_mixer)
         mixer_close(mixer);

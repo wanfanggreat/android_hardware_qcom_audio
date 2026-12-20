@@ -142,17 +142,22 @@ int speaker_rotation_dsp_test_ready(struct audio_device *adev);
  * platform_speaker_log_dsp_state_snapshot(). */
 void speaker_rotation_log_dsp_state_snapshot(struct audio_device *adev);
 
-/* R4.5 DSP debug props: read persist.vendor.dsp.rate_prewrite
- * (0/1, default 1) and persist.vendor.dsp.resume_ack_ms (5/20,
- * default 5) once, push the validated pair to all four amps'
- * kernel controls with readback.  Called by platform_init after
+/* R4.5/R4.6 DSP debug props: read the persist.vendor.dsp.*
+ * experiment props once (exp_group G0..G6 or unset; individual
+ * w1/calib_preload/delta_init/none_handshake/state_poll/
+ * fs_running_gate 0/1 overrides; rate_prewrite 0/1 default 1;
+ * resume_ack_ms 5/20 default 5), compute the effective vector
+ * ONCE (defaults -> group vector -> individual overrides; all
+ * unset = exact R4.5 defaults), and push all kernel switches to
+ * all four amps with readback.  Called by platform_init after
  * the DSP mixer file resolves and before audio_route_init (so
  * the first DSP power-up already uses the experiment config);
- * force_defaults=1 re-pushes (1,5) on the ASP fallback path.
- * Any apply/readback failure re-pushes defaults on all amps;
- * persistent failure sets dsp_debug_props_failed and the DSP
- * gate stays closed (mixed configuration never runs).  Returns
- * 0 on clean apply, -EIO on fallback/failed-closed. */
+ * force_defaults=1 re-pushes the default vector on the ASP
+ * fallback path.  Any apply/readback failure re-pushes the
+ * effective vector once, then defaults on all amps; persistent
+ * failure sets dsp_debug_props_failed and the DSP gate stays
+ * closed (mixed configuration never runs).  Returns 0 on clean
+ * effective apply, -EIO on fallback/failed-closed/invalid raw. */
 int speaker_rotation_apply_dsp_debug_props(struct audio_device *adev,
                                            int force_defaults);
 
