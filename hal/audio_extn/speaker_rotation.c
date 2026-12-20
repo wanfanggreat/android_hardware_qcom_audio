@@ -317,10 +317,11 @@ static bool dsp_path_active_dsp = false;
 static bool dsp_path_initialized = false;
 /* R4.5 DSP debug props (persist.vendor.dsp.*): read once by
  * speaker_rotation_apply_dsp_debug_props() during platform_init
- * (after the DSP mixer file resolves, before audio_route_init
- * applies the Preload switch), pushed to all four amps with
- * readback, never re-read or re-pushed at runtime.  Written
- * only at init; dsp_debug_props_failed fails the DSP gate shut. */
+ * (unconditionally -- ASP and DSP requested paths alike -- before
+ * audio_route_init applies the Preload switch; R4.7 fix round,
+ * see platform.c), pushed to all four amps with readback, never
+ * re-read or re-pushed at runtime.  Written only at init;
+ * dsp_debug_props_failed fails the DSP gate shut. */
 static bool dsp_debug_props_applied = false;
 static bool dsp_debug_props_failed = false;
 static int dsp_debug_rate_prewrite = 1;
@@ -329,7 +330,13 @@ static int dsp_debug_resume_ack_ms = 5;
  * init reset above the apply function can clear it).
  * R4.7 P3: dc_fix/pll_force/virt2_read/mute_gate appended (kernel
  * defaults 0/1/0/1); the defaults/group table below is mirrored by
- * exp/cs35l41-exp.cpp for the stock-HAL path -- keep both in sync. */
+ * exp/cs35l41-exp.cpp for the stock-HAL path -- keep both in sync.
+ * CROSS-REF: exp/cs35l41-exp.cpp comments (Effective /
+ * group_vector / compute_effective) point back here; any change to
+ * defaults, group columns, prop names (incl. the
+ * w1_prewrite/w1 and delta/delta_init aliases) or the
+ * defaults < group < present-single precedence MUST be applied in
+ * both files. */
 struct dsp_debug_effective {
     int w1;
     int calib;
@@ -2246,8 +2253,14 @@ void speaker_rotation_init_dsp_path(void)
 
 /* R4.6 experiment-group selection (P6).  Effective vector computed
  * once at init apply: defaults first, then the exp_group vector
- * (every group: rate=1, ack=20, poll=1), then any individually
- * set persist.vendor.dsp.* prop overrides its switch.  All props
+ * (every group: rate=1, ack=20, poll=1), then any PRESENT
+ * individual persist.vendor.dsp.* prop overrides its switch --
+ * present means set at all, and it wins even when its value equals
+ * the default (e.g. explicit resume_ack_ms=5 beats the group
+ * ack=20; explicit w1_prewrite=1 beats a group w1=0).  rate/ack
+ * props are read with an empty unset sentinel, never with a
+ * "1"/"5" default that would make "explicitly set to the default"
+ * indistinguishable from unset.  All props
  * unset reproduces the exact R4.5 defaults {w1=1, calib=0,
  * delta=0, none=0, poll=0, rate=1, ack=5, gate=1} plus the R4.7
  * kernel defaults {dc_fix=0, pll_force=1, virt2_read=0,
@@ -2256,7 +2269,15 @@ void speaker_rotation_init_dsp_path(void)
  * paths): G0 dc=0 pll=1, G1 dc=0 pll=1, G2 dc=1 pll=1, G3 dc=0
  * pll=0, G4 dc=1 pll=0, G5 dc=1 pll=0; G6 (R4.6 only) keeps the
  * defaults.  virt2_read/mute_gate have no group column (individual
- * props only).  Mirrored by exp/cs35l41-exp.cpp -- keep in sync. */
+ * props only).  Mirrored by exp/cs35l41-exp.cpp -- keep in sync.
+ * Full non-default group columns (all other fields = defaults,
+ * rate=1 everywhere): G0 poll=1 ack=20; G1 w1=0 poll=1 ack=20;
+ * G2 calib=1 poll=1 ack=20; G3 delta=1 poll=1 ack=20 gate=0;
+ * G4 calib=1 delta=1 poll=1 ack=20 gate=0;
+ * G5 w1=0 calib=1 delta=1 poll=1 ack=20 gate=0;
+ * G6 w1=0 calib=1 delta=1 none=1 poll=1 ack=20 gate=0.
+ * The R4.6-era columns are kept for group-only runs; present
+ * singles always win over them (see above). */
 static void dsp_debug_group_vector(const char *group,
                                    struct dsp_debug_effective *eff)
 {
@@ -2432,10 +2453,13 @@ static int dsp_debug_apply_round(struct mixer *mixer,
  * matching kernel controls in the same build; on the stock-HAL
  * path exp/cs35l41-exp (push mode) implements the identical
  * vector from the same props/table.
- * Called from platform_init after the DSP mixer file resolved
- * and before audio_route_init applies the Preload switch (the
- * first DSP power-up), so the values are in effect before the
- * first wm_halo_event of this HAL incarnation.
+ * Called once from platform_init, unconditionally on the ASP and
+ * DSP requested paths alike (the debug kcontrols are
+ * path-independent; platform.c), before audio_route_init applies
+ * the Preload switch (the first DSP power-up), so the values are
+ * in effect before the first wm_halo_event of this HAL
+ * incarnation.  The DSPDBG effective line is emitted on this
+ * apply on every path.
  * force_defaults=1 re-pushes the default vector on the ASP
  * fallback path.
  *
@@ -2486,14 +2510,25 @@ int speaker_rotation_apply_dsp_debug_props(struct audio_device *adev,
         group_for_log = "default";
     } else {
         property_get("persist.vendor.dsp.exp_group", raw_group, "");
-        property_get("persist.vendor.dsp.w1", raw_w1, "");
+        /* Protocol names first (DSP-TEST: w1_prewrite / delta),
+         * legacy R4.5/R4.6 aliases (.w1 / .delta_init) only as
+         * fallback when the protocol prop is unset.  Mirror of
+         * exp/cs35l41-exp.cpp get_prop_first_present(). */
+        property_get("persist.vendor.dsp.w1_prewrite", raw_w1, "");
+        if (!raw_w1[0])
+            property_get("persist.vendor.dsp.w1", raw_w1, "");
         property_get("persist.vendor.dsp.calib_preload", raw_calib, "");
-        property_get("persist.vendor.dsp.delta_init", raw_delta, "");
+        property_get("persist.vendor.dsp.delta", raw_delta, "");
+        if (!raw_delta[0])
+            property_get("persist.vendor.dsp.delta_init", raw_delta, "");
         property_get("persist.vendor.dsp.none_handshake", raw_none, "");
         property_get("persist.vendor.dsp.state_poll", raw_poll, "");
         property_get("persist.vendor.dsp.fs_running_gate", raw_gate, "");
-        property_get("persist.vendor.dsp.rate_prewrite", raw_rate, "1");
-        property_get("persist.vendor.dsp.resume_ack_ms", raw_ack, "5");
+        /* Empty default = unset sentinel (see precedence note at
+         * dsp_debug_group_vector): a present "1"/"5" must win over
+         * the group column, so do NOT default these reads. */
+        property_get("persist.vendor.dsp.rate_prewrite", raw_rate, "");
+        property_get("persist.vendor.dsp.resume_ack_ms", raw_ack, "");
         property_get("persist.vendor.dsp.dc_fix", raw_dc, "");
         property_get("persist.vendor.dsp.pll_force", raw_pll, "");
         property_get("persist.vendor.dsp.virt2_read", raw_virt2, "");
@@ -2523,13 +2558,20 @@ int speaker_rotation_apply_dsp_debug_props(struct audio_device *adev,
                                  &eff.virt2_read, &invalid);
         dsp_debug_parse_override(raw_mgate, eff.mute_gate,
                                  &eff.mute_gate, &invalid);
-        if (!strcmp(raw_rate, "0"))
-            eff.rate = 0;
-        else if (strcmp(raw_rate, "1"))
-            invalid = true;
-        if (!strcmp(raw_ack, "20"))
+        /* rate is a 0/1 switch: present "0"/"1" both win;
+         * dsp_debug_parse_override keeps the group value only
+         * when unset/invalid. */
+        dsp_debug_parse_override(raw_rate, eff.rate, &eff.rate,
+                                 &invalid);
+        /* ack takes 5 or 20: a present value wins in BOTH cases
+         * (the pre-fix code assigned only on "20", so an explicit
+         * resume_ack_ms=5 kept the group ack=20); unset keeps the
+         * group column. */
+        if (!strcmp(raw_ack, "5"))
+            eff.ack = 5;
+        else if (!strcmp(raw_ack, "20"))
             eff.ack = 20;
-        else if (strcmp(raw_ack, "5"))
+        else if (raw_ack[0])
             invalid = true;
     }
 
