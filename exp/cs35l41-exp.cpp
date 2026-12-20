@@ -66,6 +66,16 @@
  * defaults < group < present-single precedence MUST be applied in
  * both files.
  *
+ * Boot-push readiness (R4.7 fix round): the init service starts
+ * this binary with no arguments ("push") from `on boot`, which can
+ * fire before the CS35L41 codec has registered its ALSA controls
+ * (and a mixer handle opened that early never learns new controls).
+ * Push mode therefore waits (bounded) for the debug card to expose
+ * all switches on a FRESH mixer handle before computing the
+ * effective vector, so boot push applies exactly what a later
+ * manual push applies.  verify/release keep the immediate
+ * single-open behaviour.
+ *
  * Kernel CSPL_STATE values (coeff control, kernel cs35l41.h
  * enum cs35l41_cspl_st): RUNNING=0, ERROR=1, MUTED=2, REINITING=3,
  * DIAGNOSING=6.  Note RUNNING is 0, not 2.
@@ -79,6 +89,7 @@
 #include <stdlib.h>
 #include <string>
 #include <string.h>
+#include <unistd.h>
 
 #include <log/log.h>
 #include <android-base/properties.h>
@@ -351,6 +362,82 @@ const SwitchEntry kSwitches[] = {
     {"DSP Debug Mute Gate", &Effective::mute_gate},
     {"DSP Debug Resume Ack Ms", &Effective::ack},
 };
+
+/* True when SPK1 and SPK4 expose every push switch on this mixer
+ * handle (first and last amp bracket codec registration). */
+bool debug_switches_present(struct mixer* mixer) {
+    const int probe_spk[] = {1, kNumSpk};
+    if (mixer == nullptr)
+        return false;
+    for (size_t s = 0; s < sizeof(probe_spk) / sizeof(probe_spk[0]);
+         s++) {
+        for (size_t i = 0;
+             i < sizeof(kSwitches) / sizeof(kSwitches[0]); i++) {
+            int v = -1;
+            if (spk_int_read(mixer, probe_spk[s], kSwitches[i].suffix,
+                             &v) != 0)
+                return false;
+        }
+    }
+    return true;
+}
+
+/* Push-mode card acquisition with bounded wait: poll
+ * open_debug_card() on a FRESH mixer handle every 250 ms for up to
+ * 30 s until the debug card exposes all switches.  A mixer opened
+ * before the codec registers controls never learns them, and the
+ * init service starts this binary from `on boot`, which can race
+ * codec registration; a single immediate open (the pre-fix
+ * behaviour) could therefore push a defaults-only vector (or fail
+ * every write ENOENT) and never retry, unlike a manual push run
+ * seconds later.  On timeout the last open_debug_card() result is
+ * returned unchanged so the push fails loudly through the normal
+ * readback/exit path instead of hanging boot. */
+struct mixer* open_debug_card_wait(int* card_out) {
+    constexpr int kWaitMs = 30000;
+    constexpr int kPollMs = 250;
+    struct mixer* mixer = nullptr;
+    int card = -1;
+    for (int waited = 0; waited <= kWaitMs; waited += kPollMs) {
+        mixer = open_debug_card(&card);
+        if (mixer != nullptr && debug_switches_present(mixer)) {
+            if (waited > 0) {
+                printf("cs35l41-exp push: debug card %d ready after "
+                       "%d ms wait\n",
+                       card, waited);
+                fflush(stdout);
+                ALOGI("push: debug card ready after %d ms wait",
+                      waited);
+            }
+            *card_out = card;
+            return mixer;
+        }
+        if (mixer != nullptr)
+            mixer_close(mixer);
+        mixer = nullptr;
+        if (waited == 0) {
+            printf("cs35l41-exp push: debug switches not ready yet; "
+                   "waiting up to %d ms for codec registration\n",
+                   kWaitMs);
+            fflush(stdout);
+            ALOGW("push: debug switches not ready; waiting up to "
+                  "%d ms",
+                  kWaitMs);
+        }
+        if (waited < kWaitMs)
+            usleep(kPollMs * 1000);
+    }
+    printf("cs35l41-exp push: debug switches still missing after "
+           "%d ms; pushing against best available card\n",
+           kWaitMs);
+    fflush(stdout);
+    ALOGE("push: debug switches missing after %d ms wait", kWaitMs);
+    /* Timed out: return whatever the final probe found (may be a
+     * fallback card without the controls, or nullptr). */
+    mixer = open_debug_card(&card);
+    *card_out = card;
+    return mixer;
+}
 
 void print_effective(const char* tag, const char* group,
                      const Effective& eff, bool invalid) {
@@ -679,7 +766,13 @@ int main(int argc, char* argv[]) {
     }
 
     int card = -1;
-    struct mixer* mixer = open_debug_card(&card);
+    /* Push (incl. the no-arg boot run) waits boundedly for codec
+     * registration; verify/release open immediately as before.
+     * The effective vector is computed inside mode_push(), i.e.
+     * after the wait, from the then-current props. */
+    struct mixer* mixer =
+        (strcmp(mode, "push") == 0) ? open_debug_card_wait(&card)
+                                    : open_debug_card(&card);
     if (mixer == nullptr) {
         fprintf(stderr,
                 "cs35l41-exp: no usable sound card found (tried "
