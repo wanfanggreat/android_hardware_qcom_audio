@@ -1,0 +1,53 @@
+// R4.7 P3: HAL selection shim + HAL-independent CS35L41 experiment tool.
+//
+// The shim (audio.primary.p11_pro_plus, 32-bit only) is selected by
+// libhardware when ro.hardware.audio.primary=p11_pro_plus and
+// delegates to audio.primary.kona (CAF, default) or
+// audio.primary.lenovo-stock (stock blob) per
+// persist.vendor.audio.hal.  The device tree (P1) must add both
+// modules to PRODUCT_PACKAGES and install the stock blob; see the
+// R4.7 P3 report for the exact device-tree spec.
+
+cc_library_shared {
+    name: "audio.primary.p11_pro_plus",
+    vendor: true,
+    compile_multilib: "32",
+    relative_install_path: "hw",
+    srcs: [
+        "audio_primary_shim.cpp",
+    ],
+    header_libs: [
+        "libhardware_headers",
+    ],
+    shared_libs: [
+        "libcutils",
+        "libdl",
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
+
+cc_binary {
+    name: "cs35l41-exp",
+    vendor: true,
+    srcs: [
+        "cs35l41-exp.cpp",
+    ],
+    include_dirs: [
+        "external/tinyalsa/include",
+    ],
+    shared_libs: [
+        "libtinyalsa",
+        "libbase",
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
