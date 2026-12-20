@@ -3473,10 +3473,24 @@ void *platform_init(struct audio_device *adev)
          * only when the DSP file resolved AND loaded, ASP on every
          * fallback -- via speaker_rotation_set_dsp_path_active().
          * Runtime code never re-reads the property and decides the
-         * path from active_path only.  See speaker_rotation.c. */
+         * path from active_path only.  See speaker_rotation.c.
+         * R4.7 fix round: the DSP-debug props apply below is
+         * UNCONDITIONAL (ASP and DSP requested paths alike, still
+         * before audio_route_init) -- the debug kcontrols are
+         * path-independent kernel switches and pushing them is
+         * safe/idempotent, and the DSPDBG effective line then
+         * exists as boot evidence on ASP too.  Previously the
+         * apply sat inside the dsp-requested+mixer-resolved branch
+         * only, so an ASP boot (incl. caf G0/G5 of the R4.7 device
+         * test) never applied the vector at all. */
         bool dsp_mixer_selected = false;
 
         speaker_rotation_init_dsp_path();
+        /* R4.5 (now unconditional): debug props must land before
+         * audio_route_init.  Exactly one apply(0) here on every
+         * path; the dsp-load-failure branch below may still
+         * re-push defaults via apply(1). */
+        speaker_rotation_apply_dsp_debug_props(adev, 0);
         if (speaker_rotation_dsp_path_requested()) {
             strlcpy(mixer_xml_file, "mixer_paths_dsp.xml",
                     sizeof(mixer_xml_file));
@@ -3485,8 +3499,6 @@ void *platform_init(struct audio_device *adev)
                 ALOGI("%s: speaker path requested=dsp active=asp"
                       "(pending load) resolved DSP mixer file: %s",
                       __func__, mixer_xml_file);
-            /* R4.5: debug props must land before audio_route_init. */
-            speaker_rotation_apply_dsp_debug_props(adev, 0);
             } else {
                 ALOGW("%s: speaker path requested=dsp active=asp "
                       "reason=dsp-mixer-file-not-found file="
