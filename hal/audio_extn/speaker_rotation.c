@@ -326,7 +326,10 @@ static bool dsp_debug_props_failed = false;
 static int dsp_debug_rate_prewrite = 1;
 static int dsp_debug_resume_ack_ms = 5;
 /* R4.6 P6 effective experiment vector (declared here so the
- * init reset above the apply function can clear it). */
+ * init reset above the apply function can clear it).
+ * R4.7 P3: dc_fix/pll_force/virt2_read/mute_gate appended (kernel
+ * defaults 0/1/0/1); the defaults/group table below is mirrored by
+ * exp/cs35l41-exp.cpp for the stock-HAL path -- keep both in sync. */
 struct dsp_debug_effective {
     int w1;
     int calib;
@@ -336,13 +339,17 @@ struct dsp_debug_effective {
     int rate;
     int ack;
     int gate;
+    int dc_fix;
+    int pll_force;
+    int virt2_read;
+    int mute_gate;
 };
 
 static const struct dsp_debug_effective dsp_debug_defaults = {
-    1, 0, 0, 0, 0, 1, 5, 1
+    1, 0, 0, 0, 0, 1, 5, 1, 0, 1, 0, 1
 };
 static struct dsp_debug_effective dsp_debug_effective_vec = {
-    1, 0, 0, 0, 0, 1, 5, 1
+    1, 0, 0, 0, 0, 1, 5, 1, 0, 1, 0, 1
 };
 static char dsp_debug_exp_group[16] = "none";
 
@@ -2242,28 +2249,42 @@ void speaker_rotation_init_dsp_path(void)
  * (every group: rate=1, ack=20, poll=1), then any individually
  * set persist.vendor.dsp.* prop overrides its switch.  All props
  * unset reproduces the exact R4.5 defaults {w1=1, calib=0,
- * delta=0, none=0, poll=0, rate=1, ack=5, gate=1}. */
+ * delta=0, none=0, poll=0, rate=1, ack=5, gate=1} plus the R4.7
+ * kernel defaults {dc_fix=0, pll_force=1, virt2_read=0,
+ * mute_gate=1}.
+ * R4.7 P3: dc_fix/pll_force group columns (identical on CAF/stock
+ * paths): G0 dc=0 pll=1, G1 dc=0 pll=1, G2 dc=1 pll=1, G3 dc=0
+ * pll=0, G4 dc=1 pll=0, G5 dc=1 pll=0; G6 (R4.6 only) keeps the
+ * defaults.  virt2_read/mute_gate have no group column (individual
+ * props only).  Mirrored by exp/cs35l41-exp.cpp -- keep in sync. */
 static void dsp_debug_group_vector(const char *group,
                                    struct dsp_debug_effective *eff)
 {
     *eff = dsp_debug_defaults;
     if (!strcmp(group, "G0")) {
         eff->poll = 1; eff->ack = 20;
+        eff->dc_fix = 0; eff->pll_force = 1;
     } else if (!strcmp(group, "G1")) {
         eff->w1 = 0; eff->poll = 1; eff->ack = 20;
+        eff->dc_fix = 0; eff->pll_force = 1;
     } else if (!strcmp(group, "G2")) {
         eff->calib = 1; eff->poll = 1; eff->ack = 20;
+        eff->dc_fix = 1; eff->pll_force = 1;
     } else if (!strcmp(group, "G3")) {
         eff->delta = 1; eff->poll = 1; eff->ack = 20; eff->gate = 0;
+        eff->dc_fix = 0; eff->pll_force = 0;
     } else if (!strcmp(group, "G4")) {
         eff->calib = 1; eff->delta = 1; eff->poll = 1; eff->ack = 20;
         eff->gate = 0;
+        eff->dc_fix = 1; eff->pll_force = 0;
     } else if (!strcmp(group, "G5")) {
         eff->w1 = 0; eff->calib = 1; eff->delta = 1; eff->poll = 1;
         eff->ack = 20; eff->gate = 0;
+        eff->dc_fix = 1; eff->pll_force = 0;
     } else if (!strcmp(group, "G6")) {
         eff->w1 = 0; eff->calib = 1; eff->delta = 1; eff->none = 1;
         eff->poll = 1; eff->ack = 20; eff->gate = 0;
+        /* dc_fix/pll_force keep defaults (0/1); no R4.7 column. */
     }
     /* rate stays 1 in every group (already the default). */
 }
@@ -2331,23 +2352,33 @@ static void dsp_debug_store_effective(
 static int dsp_debug_apply_round(struct mixer *mixer,
                                  const struct dsp_debug_effective *eff)
 {
-    /* Suffixes parallel to values[] below. */
+    /* Suffixes parallel to values[] below.  R4.7 P3 appends the
+     * Dc Fix/Pll Force/Virt2 Read/Mute Gate kernel switches (same
+     * strict write+readback contract as the R4.5 switches). */
     static const char *const switches[] = {
         "DSP Debug W1 Prewrite",
         "DSP Debug None Handshake",
         "DSP Debug State Poll",
         "DSP Debug Fs Running Gate",
         "DSP Debug Rate Prewrite",
+        "DSP Debug Dc Fix",
+        "DSP Debug Pll Force",
+        "DSP Debug Virt2 Read",
+        "DSP Debug Mute Gate",
     };
     int failed = 0;
     int spk;
-    int values[5];
+    int values[9];
 
     values[0] = eff->w1;
     values[1] = eff->none;
     values[2] = eff->poll;
     values[3] = eff->gate;
     values[4] = eff->rate;
+    values[5] = eff->dc_fix;
+    values[6] = eff->pll_force;
+    values[7] = eff->virt2_read;
+    values[8] = eff->mute_gate;
 
     if (!mixer)
         return 0xf;
@@ -2375,23 +2406,32 @@ static int dsp_debug_apply_round(struct mixer *mixer,
         if (!ok) {
             failed |= 1 << (spk - 1);
             ALOGW("%s: DSPDBG SPK%d apply failed (w1=%d none=%d "
-                  "poll=%d gate=%d rate=%d ack=%d)", __func__, spk,
+                  "poll=%d gate=%d rate=%d ack=%d dc=%d pll=%d "
+                  "virt2=%d mgate=%d)", __func__, spk,
                   eff->w1, eff->none, eff->poll, eff->gate, eff->rate,
-                  eff->ack);
+                  eff->ack, eff->dc_fix, eff->pll_force,
+                  eff->virt2_read, eff->mute_gate);
         } else {
             ALOGI("%s: DSPDBG SPK%d push ok w1=%d none=%d poll=%d "
-                  "gate=%d rate=%d ack=%d", __func__, spk, eff->w1,
-                  eff->none, eff->poll, eff->gate, eff->rate, eff->ack);
+                  "gate=%d rate=%d ack=%d dc=%d pll=%d virt2=%d "
+                  "mgate=%d", __func__, spk, eff->w1,
+                  eff->none, eff->poll, eff->gate, eff->rate, eff->ack,
+                  eff->dc_fix, eff->pll_force, eff->virt2_read,
+                  eff->mute_gate);
         }
     }
     return failed;
 }
 
 /*
- * Read the R4.6 experiment props once, compute the effective
+ * Read the R4.6/R4.7 experiment props once, compute the effective
  * vector (defaults -> exp_group -> individual overrides), then
  * push ALL kernel switches (W1/None/StatePoll/FsRunningGate/
- * RatePrewrite/ResumeAckMs) to all four amps with readback.
+ * RatePrewrite/DcFix/PllForce/Virt2Read/MuteGate/ResumeAckMs) to
+ * all four amps with readback.  The R4.7 switches require the
+ * matching kernel controls in the same build; on the stock-HAL
+ * path exp/cs35l41-exp (push mode) implements the identical
+ * vector from the same props/table.
  * Called from platform_init after the DSP mixer file resolved
  * and before audio_route_init applies the Preload switch (the
  * first DSP power-up), so the values are in effect before the
@@ -2420,6 +2460,10 @@ int speaker_rotation_apply_dsp_debug_props(struct audio_device *adev,
     char raw_gate[PROPERTY_VALUE_MAX] = {0};
     char raw_rate[PROPERTY_VALUE_MAX] = {0};
     char raw_ack[PROPERTY_VALUE_MAX] = {0};
+    char raw_dc[PROPERTY_VALUE_MAX] = {0};
+    char raw_pll[PROPERTY_VALUE_MAX] = {0};
+    char raw_virt2[PROPERTY_VALUE_MAX] = {0};
+    char raw_mgate[PROPERTY_VALUE_MAX] = {0};
     struct dsp_debug_effective eff;
     const char *group_for_log;
     bool invalid = false;
@@ -2450,6 +2494,10 @@ int speaker_rotation_apply_dsp_debug_props(struct audio_device *adev,
         property_get("persist.vendor.dsp.fs_running_gate", raw_gate, "");
         property_get("persist.vendor.dsp.rate_prewrite", raw_rate, "1");
         property_get("persist.vendor.dsp.resume_ack_ms", raw_ack, "5");
+        property_get("persist.vendor.dsp.dc_fix", raw_dc, "");
+        property_get("persist.vendor.dsp.pll_force", raw_pll, "");
+        property_get("persist.vendor.dsp.virt2_read", raw_virt2, "");
+        property_get("persist.vendor.dsp.mute_gate", raw_mgate, "");
 
         if (!dsp_debug_group_valid(raw_group))
             invalid = true;
@@ -2467,6 +2515,14 @@ int speaker_rotation_apply_dsp_debug_props(struct audio_device *adev,
                                  &invalid);
         dsp_debug_parse_override(raw_gate, eff.gate, &eff.gate,
                                  &invalid);
+        dsp_debug_parse_override(raw_dc, eff.dc_fix, &eff.dc_fix,
+                                 &invalid);
+        dsp_debug_parse_override(raw_pll, eff.pll_force, &eff.pll_force,
+                                 &invalid);
+        dsp_debug_parse_override(raw_virt2, eff.virt2_read,
+                                 &eff.virt2_read, &invalid);
+        dsp_debug_parse_override(raw_mgate, eff.mute_gate,
+                                 &eff.mute_gate, &invalid);
         if (!strcmp(raw_rate, "0"))
             eff.rate = 0;
         else if (strcmp(raw_rate, "1"))
@@ -2500,20 +2556,27 @@ int speaker_rotation_apply_dsp_debug_props(struct audio_device *adev,
         if (invalid)
             ALOGW("%s: DSPDBG exp_group=%s effective w1=%d calib=%d "
                   "delta=%d none=%d poll=%d rate=%d ack=%d gate=%d "
+                  "dc=%d pll=%d virt2=%d mgate=%d "
                   "INVALID raw_group=\"%s\" raw_w1=\"%s\" "
                   "raw_calib=\"%s\" raw_delta=\"%s\" raw_none=\"%s\" "
                   "raw_poll=\"%s\" raw_gate=\"%s\" raw_rate=\"%s\" "
-                  "raw_ack=\"%s\"", __func__, group_for_log, eff.w1,
+                  "raw_ack=\"%s\" raw_dc=\"%s\" raw_pll=\"%s\" "
+                  "raw_virt2=\"%s\" raw_mgate=\"%s\"", __func__,
+                  group_for_log, eff.w1,
                   eff.calib, eff.delta, eff.none, eff.poll, eff.rate,
-                  eff.ack, eff.gate, raw_group, raw_w1, raw_calib,
+                  eff.ack, eff.gate, eff.dc_fix, eff.pll_force,
+                  eff.virt2_read, eff.mute_gate, raw_group, raw_w1,
+                  raw_calib,
                   raw_delta, raw_none, raw_poll, raw_gate, raw_rate,
-                  raw_ack);
+                  raw_ack, raw_dc, raw_pll, raw_virt2, raw_mgate);
         else
             ALOGI("%s: DSPDBG exp_group=%s effective w1=%d calib=%d "
                   "delta=%d none=%d poll=%d rate=%d ack=%d gate=%d "
+                  "dc=%d pll=%d virt2=%d mgate=%d "
                   "spk_mask=0xf", __func__, group_for_log, eff.w1,
                   eff.calib, eff.delta, eff.none, eff.poll, eff.rate,
-                  eff.ack, eff.gate);
+                  eff.ack, eff.gate, eff.dc_fix, eff.pll_force,
+                  eff.virt2_read, eff.mute_gate);
         /* R4.6 P3: kick the calib preload (no-op unless the
          * effective calib_preload switch is on).  This is the
          * last point before audio_route_init applies the Preload
@@ -2534,10 +2597,12 @@ int speaker_rotation_apply_dsp_debug_props(struct audio_device *adev,
             dsp_debug_store_effective(&eff, false, group_for_log);
             ALOGI("%s: DSPDBG exp_group=%s effective w1=%d calib=%d "
                   "delta=%d none=%d poll=%d rate=%d ack=%d gate=%d "
+                  "dc=%d pll=%d virt2=%d mgate=%d "
                   "repush-effective-ok first_failed_mask=0x%x",
                   __func__, group_for_log, eff.w1, eff.calib, eff.delta,
                   eff.none, eff.poll, eff.rate, eff.ack, eff.gate,
-                  first_failed_mask);
+                  eff.dc_fix, eff.pll_force, eff.virt2_read,
+                  eff.mute_gate, first_failed_mask);
             speaker_rotation_calib_preload_kick(adev);
             if (own_mixer)
                 mixer_close(mixer);
@@ -2555,12 +2620,14 @@ int speaker_rotation_apply_dsp_debug_props(struct audio_device *adev,
     if (failed_mask == 0) {
         ALOGE("%s: DSPDBG props FALLBACK-TO-DEFAULT exp_group=none "
               "effective w1=1 calib=0 delta=0 none=0 poll=0 rate=1 "
-              "ack=5 gate=1 failed_mask=0x%x "
+              "ack=5 gate=1 dc=0 pll=1 virt2=0 mgate=1 "
+              "failed_mask=0x%x "
               "reason=apply-or-readback-failed", __func__, failed_mask);
     } else {
         ALOGE("%s: DSPDBG props FAILED-DISABLED exp_group=none "
               "effective w1=1 calib=0 delta=0 none=0 poll=0 rate=1 "
-              "ack=5 gate=1 failed_mask=0x%x gate=closed", __func__,
+              "ack=5 gate=1 dc=0 pll=1 virt2=0 mgate=1 "
+              "failed_mask=0x%x gate=closed", __func__,
               failed_mask);
     }
     if (own_mixer)
