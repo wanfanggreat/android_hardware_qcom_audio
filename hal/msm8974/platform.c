@@ -3485,6 +3485,8 @@ void *platform_init(struct audio_device *adev)
                 ALOGI("%s: speaker path requested=dsp active=asp"
                       "(pending load) resolved DSP mixer file: %s",
                       __func__, mixer_xml_file);
+            /* R4.5: debug props must land before audio_route_init. */
+            speaker_rotation_apply_dsp_debug_props(adev, 0);
             } else {
                 ALOGW("%s: speaker path requested=dsp active=asp "
                       "reason=dsp-mixer-file-not-found file="
@@ -3543,6 +3545,8 @@ void *platform_init(struct audio_device *adev)
                   "no audio route produced", __func__,
                   mixer_xml_file);
             speaker_rotation_set_dsp_path_active(0);
+            /* R4.5: restore kernel debug-prop defaults before ASP reload. */
+            speaker_rotation_apply_dsp_debug_props(adev, 1);
             memset(mixer_xml_file, 0, sizeof(mixer_xml_file));
             snprintf(mixer_xml_file, sizeof(mixer_xml_file), "%s_%s_%s.xml",
                              MIXER_XML_BASE_STRING, snd_split_handle->snd_card,

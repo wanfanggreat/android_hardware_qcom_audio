@@ -247,6 +247,23 @@ static int spk_ctl_int_read(struct mixer *mixer, int spk,
     return 0;
 }
 
+/* Integer write of the static control "SPK{spk} <suffix>";
+ * companion to spk_ctl_int_read() for the R4.5 DSP debug props. */
+static int spk_ctl_int_write(struct mixer *mixer, int spk,
+                             const char *ctl_suffix, int value)
+{
+    char name[48];
+    struct mixer_ctl *ctl;
+
+    if (!mixer || !ctl_suffix)
+        return -EINVAL;
+    snprintf(name, sizeof(name), "SPK%d %s", spk, ctl_suffix);
+    ctl = mixer_get_ctl_by_name(mixer, name);
+    if (!ctl)
+        return -ENOENT;
+    return mixer_ctl_set_value(ctl, 0, value);
+}
+
 /* Full DSP-path readiness for one speaker: DSP PCM source selected,
  * protection firmware booted, and that firmware selected on DSP1.
  * Short-circuits in the listed order so the common ASP case costs a
@@ -293,6 +310,16 @@ static pthread_mutex_t dsp_path_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool dsp_path_requested = false;
 static bool dsp_path_active_dsp = false;
 static bool dsp_path_initialized = false;
+/* R4.5 DSP debug props (persist.vendor.dsp.*): read once by
+ * speaker_rotation_apply_dsp_debug_props() during platform_init
+ * (after the DSP mixer file resolves, before audio_route_init
+ * applies the Preload switch), pushed to all four amps with
+ * readback, never re-read or re-pushed at runtime.  Written
+ * only at init; dsp_debug_props_failed fails the DSP gate shut. */
+static bool dsp_debug_props_applied = false;
+static bool dsp_debug_props_failed = false;
+static int dsp_debug_rate_prewrite = 1;
+static int dsp_debug_resume_ack_ms = 5;
 
 static bool dsp_path_is_active_dsp(void)
 {
@@ -1851,6 +1878,10 @@ void speaker_rotation_init_dsp_path(void)
     calib_thread_running = false;
     calib_kick_again = false;
     calib_last_gate_blocked_ns = 0;
+    dsp_debug_props_applied = false;
+    dsp_debug_props_failed = false;
+    dsp_debug_rate_prewrite = 1;
+    dsp_debug_resume_ack_ms = 5;
     calib_last_gate_blocked_mask = 0;
     memset(calib_last_gate_blocked_boot_gen, 0,
            sizeof(calib_last_gate_blocked_boot_gen));
@@ -1870,6 +1901,160 @@ void speaker_rotation_init_dsp_path(void)
           "load decision by platform_init) prop=%s",
           __func__, requested ? "dsp" : "asp",
           value[0] != '\0' ? value : "(unset)");
+}
+
+/* One round of DSP debug-prop application to all four amps with
+ * readback; returns the per-amp failure mask (bit i = SPK{i+1}). */
+static int dsp_debug_apply_round(struct mixer *mixer, int rate, int ack)
+{
+    int failed = 0;
+    int spk;
+
+    if (!mixer)
+        return 0xf;
+    for (spk = 1; spk <= SPEAKER_ROTATION_NUM_SPK; spk++) {
+        int v = -1;
+
+        if (spk_ctl_int_write(mixer, spk, "DSP Debug Rate Prewrite",
+                              rate) < 0 ||
+            spk_ctl_int_read(mixer, spk, "DSP Debug Rate Prewrite",
+                             &v) < 0 || v != rate ||
+            spk_ctl_int_write(mixer, spk, "DSP Debug Resume Ack Ms",
+                              ack) < 0 ||
+            spk_ctl_int_read(mixer, spk, "DSP Debug Resume Ack Ms",
+                             &v) < 0 || v != ack) {
+            failed |= 1 << (spk - 1);
+            ALOGW("%s: DSPDBG SPK%d apply failed (rate=%d ack=%d)",
+                  __func__, spk, rate, ack);
+        }
+    }
+    return failed;
+}
+
+/*
+ * Read persist.vendor.dsp.rate_prewrite (0/1, default 1) and
+ * persist.vendor.dsp.resume_ack_ms (5/20, default 5) once, then
+ * push the validated pair to all four amps' kernel controls
+ * with readback.  Called from platform_init after the DSP mixer
+ * file resolved and before audio_route_init applies the Preload
+ * switch (the first DSP power-up), so the values are in effect
+ * before the first wm_halo_event of this HAL incarnation.
+ * force_defaults=1 re-pushes (1,5) on the ASP fallback path.
+ *
+ * Consistency policy: any amp failing set/readback makes the
+ * whole round fall back to defaults on all four amps; if that
+ * also fails, dsp_debug_props_failed closes the DSP gate (the
+ * amps must never run mixed experiment configuration).  Returns
+ * 0 on clean apply, -EIO when the effective config fell back or
+ * failed closed (experiment group invalid either way).
+ */
+int speaker_rotation_apply_dsp_debug_props(struct audio_device *adev,
+                                           int force_defaults)
+{
+    char raw_rate[PROPERTY_VALUE_MAX] = {0};
+    char raw_ack[PROPERTY_VALUE_MAX] = {0};
+    int rate = 1, ack = 5;
+    bool invalid = false;
+    int failed_mask;
+    struct mixer *mixer;
+    bool own_mixer = false;
+
+    if (!adev)
+        return -EINVAL;
+
+    pthread_mutex_lock(&dsp_path_lock);
+    if (dsp_debug_props_applied && !force_defaults) {
+        pthread_mutex_unlock(&dsp_path_lock);
+        return 0;
+    }
+    pthread_mutex_unlock(&dsp_path_lock);
+
+    if (force_defaults) {
+        snprintf(raw_rate, sizeof(raw_rate), "default");
+        snprintf(raw_ack, sizeof(raw_ack), "default");
+    } else {
+        property_get("persist.vendor.dsp.rate_prewrite", raw_rate, "1");
+        property_get("persist.vendor.dsp.resume_ack_ms", raw_ack, "5");
+        if (!strcmp(raw_rate, "0"))
+            rate = 0;
+        else if (strcmp(raw_rate, "1"))
+            invalid = true;
+        if (!strcmp(raw_ack, "20"))
+            ack = 20;
+        else if (strcmp(raw_ack, "5"))
+            invalid = true;
+        if (invalid) {
+            rate = 1;
+            ack = 5;
+        }
+    }
+
+    mixer = adev->mixer;
+    if (!mixer) {
+        mixer = mixer_open(adev->snd_card);
+        own_mixer = mixer != NULL;
+    }
+    failed_mask = dsp_debug_apply_round(mixer, rate, ack);
+    if (failed_mask != 0 && !own_mixer) {
+        struct mixer *fresh = mixer_open(adev->snd_card);
+
+        if (fresh) {
+            failed_mask = dsp_debug_apply_round(fresh, rate, ack);
+            if (own_mixer)
+                mixer_close(mixer);
+            mixer = fresh;
+            own_mixer = true;
+        }
+    }
+
+    if (failed_mask == 0) {
+        pthread_mutex_lock(&dsp_path_lock);
+        dsp_debug_props_applied = true;
+        dsp_debug_props_failed = false;
+        dsp_debug_rate_prewrite = rate;
+        dsp_debug_resume_ack_ms = ack;
+        pthread_mutex_unlock(&dsp_path_lock);
+        if (invalid)
+            ALOGW("%s: DSPDBG props INVALID raw_rate=\"%s\" "
+                  "raw_ack=\"%s\" effective defaults "
+                  "group=A-default(exp-invalid)",
+                  __func__, raw_rate, raw_ack);
+        else
+            ALOGI("%s: DSPDBG props applied group=%c rate_prewrite=%d "
+                  "resume_ack_ms=%d raw_rate=\"%s\" raw_ack=\"%s\" "
+                  "spk_mask=0xf",
+                  __func__,
+                  (rate == 1 && ack == 5) ? 'A' :
+                  (rate == 0 && ack == 5) ? 'B' :
+                  (rate == 1) ? 'C' : 'D',
+                  rate, ack, raw_rate, raw_ack);
+        if (own_mixer)
+            mixer_close(mixer);
+        return invalid ? -EIO : 0;
+    }
+
+    /* Phase 2: defaults on ALL amps (no mixed configuration). */
+    int first_failed_mask = failed_mask;
+    failed_mask = dsp_debug_apply_round(mixer, 1, 5);
+    pthread_mutex_lock(&dsp_path_lock);
+    dsp_debug_props_applied = true;
+    dsp_debug_rate_prewrite = 1;
+    dsp_debug_resume_ack_ms = 5;
+    dsp_debug_props_failed = failed_mask != 0;
+    pthread_mutex_unlock(&dsp_path_lock);
+    if (failed_mask == 0) {
+        ALOGE("%s: DSPDBG props FALLBACK-TO-DEFAULT "
+              "group=A-default(exp-invalid) failed_mask=0x%x "
+              "reason=apply-or-readback-failed",
+              __func__, failed_mask);
+    } else {
+        ALOGE("%s: DSPDBG props FAILED-DISABLED failed_mask=0x%x "
+              "gate=closed",
+              __func__, failed_mask);
+    }
+    if (own_mixer)
+        mixer_close(mixer);
+    return -EIO;
 }
 
 /* Legacy compatibility name: returns the CACHED requested path
@@ -2051,7 +2236,9 @@ int speaker_rotation_dsp_test_ready(struct audio_device *adev)
          * force and are never rate-limited. */
         speaker_rotation_calib_kick_ex(adev, false);
 
-    if (!adev || !adev->mixer ||
+    if (dsp_debug_props_failed)
+        blocker = "DSP debug props inconsistent across amplifiers (see DSPDBG line)";
+    else if (!adev || !adev->mixer ||
         !cirrus_all_dsp_path_ready(adev->mixer)) {
         blocker = "DSP protection path not ready (need SPKn PCM "
                   "Source=DSP, DSP Booted=1, DSP1 Firmware=protection)";
