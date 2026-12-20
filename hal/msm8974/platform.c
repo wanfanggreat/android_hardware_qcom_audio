@@ -12346,6 +12346,11 @@ int platform_speaker_dsp_test_ready(struct audio_device *adev)
     return speaker_rotation_dsp_test_ready(adev);
 }
 
+void platform_speaker_log_dsp_state_snapshot(struct audio_device *adev)
+{
+    speaker_rotation_log_dsp_state_snapshot(adev);
+}
+
 void platform_speaker_set_stream_type(int stream_type)
 {
     speaker_rotation_set_stream_type(stream_type);

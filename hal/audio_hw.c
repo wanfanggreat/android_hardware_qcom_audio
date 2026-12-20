@@ -6346,14 +6346,15 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
             } else if (dsp_since_ns != 0 &&
                        systemTime(SYSTEM_TIME_MONOTONIC) - dsp_since_ns >=
                            (int64_t)LENOVO_DSP_WARMUP_TIMEOUT_MS * 1000000) {
+                platform_speaker_log_dsp_state_snapshot(adev);
                 ALOGE("%s: DSP warmup timed out after %d ms "
                       "(usecase %d: %s, devices %#x): protection/"
                       "calibration still not ready on all four "
                       "CS35L41 (each needs PCM Source=DSP + DSP "
                       "Booted + protection firmware + "
                       "CSPL_STATE==0 + calibration DONE; per-amp "
-                      "blocker detail is logged by "
-                      "platform_speaker_dsp_test_ready).  Failing "
+                      "state snapshot logged above "
+                      "(speaker_rotation_dsp_snapshot).  Failing "
                       "this write; standby cleanup below closes "
                       "the device once and the next playback "
                       "retries warmup from scratch.",

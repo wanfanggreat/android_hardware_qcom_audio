@@ -293,6 +293,9 @@ int platform_speaker_dsp_path_active(struct audio_device *adev);
  * ASP); see speaker_rotation_kick_calibration(). */
 void platform_speaker_kick_calibration(struct audio_device *adev);
 int platform_speaker_dsp_test_ready(struct audio_device *adev);
+/* One-shot four-speaker diagnostic snapshot for the warmup
+ * timeout log (see speaker_rotation_log_dsp_state_snapshot). */
+void platform_speaker_log_dsp_state_snapshot(struct audio_device *adev);
 void platform_speaker_set_stream_type(int stream_type);
 #endif
 void platform_get_device_to_be_id_map(int **be_id_map, int *length);

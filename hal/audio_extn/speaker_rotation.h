@@ -112,6 +112,10 @@ bool speaker_rotation_dsp_test_selected(void);
  * run finishes, so a DONE->PENDING flip mid-run is not lost).
  */
 void speaker_rotation_kick_calibration(struct audio_device *adev);
+/* Force semantics: event-class kicks (this API, init, rotation,
+ * demotion) always spawn a worker run immediately; only the
+ * per-buffer warmup poll kick inside dsp_test_ready is coalescible
+ * (rate-limited in calib_kick_for_card). */
 
 /* Safety gate for the DSP test path.  Returns 1 when speaker output
  * may proceed: immediately when ASP is the ACTIVE path (including
@@ -129,6 +133,14 @@ void speaker_rotation_kick_calibration(struct audio_device *adev);
  * active; recovery is requested=asp + reboot.
  */
 int speaker_rotation_dsp_test_ready(struct audio_device *adev);
+
+/* One-shot diagnostic snapshot logged on each DSP warmup timeout
+ * (cold path, pure observation: no demote, no kick, no control
+ * writes; no-op when ASP is active).  Prints per-speaker PCM
+ * Source, DSP Booted, DSP State Booted/Running, firmware, raw
+ * CSPL_STATE and calibration state.  Called from audio_hw.c via
+ * platform_speaker_log_dsp_state_snapshot(). */
+void speaker_rotation_log_dsp_state_snapshot(struct audio_device *adev);
 
 /* Cache the stock "streamtype" classification (0=music, 1=ring,
  * 2=voicecall) from out_set_parameters, mirroring stock

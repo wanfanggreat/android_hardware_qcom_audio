@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <log/log.h>
@@ -83,7 +84,7 @@ static void cirrus_stream_type_apply(struct audio_device *adev);
  * below): the boot-flip tracker fed by every existing gate read of
  * "SPKn DSP Booted", the by-card worker kick, the DONE-invalidation
  * checkpoint helper, and the raw CSPL_STATE coeff reader. */
-static void calib_kick_for_card(int snd_card);
+static void calib_kick_for_card(int snd_card, bool force);
 static void calib_note_booted(int spk, int booted);
 static int calib_invalidate_stale_done(struct audio_device *adev);
 static int spk_cspl_state_read(struct mixer *mixer, int spk, uint32_t *out);
@@ -199,6 +200,31 @@ static int spk_ctl_enum_id(struct mixer *mixer, int spk,
     if (id < 0 || (unsigned int)id >= mixer_ctl_get_num_enums(ctl))
         return -1;
     return id;
+}
+
+/* Currently selected enum string of "SPK{spk} <suffix>", or
+ * "missing"/"unknown".  Log-only helper for the warmup-timeout
+ * snapshot; never used for gating. */
+static const char *spk_ctl_current_enum_string(struct mixer *mixer,
+                                               int spk,
+                                               const char *ctl_suffix)
+{
+    char name[48];
+    struct mixer_ctl *ctl;
+    const char *selected;
+    int id;
+
+    if (!mixer || !ctl_suffix)
+        return "unknown";
+    snprintf(name, sizeof(name), "SPK%d %s", spk, ctl_suffix);
+    ctl = mixer_get_ctl_by_name(mixer, name);
+    if (!ctl)
+        return "missing";
+    id = mixer_ctl_get_value(ctl, 0);
+    if (id < 0 || (unsigned int)id >= mixer_ctl_get_num_enums(ctl))
+        return "unknown";
+    selected = mixer_ctl_get_enum_string(ctl, id);
+    return selected ? selected : "unknown";
 }
 
 /* Single integer value of the static control "SPK{spk} <suffix>".
@@ -1073,10 +1099,24 @@ enum calib_spk_state {
 static pthread_mutex_t calib_lock = PTHREAD_MUTEX_INITIALIZER;
 static int calib_spk_state[SPEAKER_ROTATION_NUM_SPK];
 static bool calib_thread_running = false;
-/* Set when a kick arrives while a worker run is in progress; the
- * running worker honours it at exit (rerun if anything is still
- * pending) so a mid-run DONE->PENDING demotion is never lost. */
+/* Set when a force kick arrives while a worker run is in progress;
+ * the running worker honours it at exit (rerun if anything is still
+ * pending) so a mid-run DONE->PENDING demotion is never lost.
+ * Coalescible (non-force) kicks do not set this; they are retried
+ * by the rate limiter in calib_kick_for_card() instead. */
 static bool calib_kick_again = false;
+/* Last gate-blocked worker finish, for coalescing the per-buffer
+ * non-force kicks from speaker_rotation_dsp_test_ready(): while
+ * the DSP path is not ready the worker returns at the gate check
+ * (before any file read) and every such run is identical, so
+ * suppress non-force spawns for a short window when nothing
+ * changed.  Guarded by calib_lock. */
+#define CALIB_KICK_MIN_INTERVAL_MS 250
+static int64_t calib_last_gate_blocked_ns;
+static int calib_last_gate_blocked_mask;
+static unsigned int
+    calib_last_gate_blocked_boot_gen[SPEAKER_ROTATION_NUM_SPK];
+static int64_t calib_now_ns(void); /* defined above calib_kick_for_card */
 
 struct calib_thread_arg {
     int snd_card;
@@ -1147,6 +1187,11 @@ struct calib_dsp_snapshot {
     uint32_t cspl_coeff;        /* valid only when cspl_coeff_valid */
     bool cspl_coeff_valid;
     int cal_pushed;             /* -1 unknown; reference only */
+    /* Log/fingerprint only; deliberately NOT part of the stale-DONE
+     * judgement in calib_snapshot_stale_for(). */
+    int pcm_source_id;          /* -1 unknown */
+    int state_booted;           /* DSP State Booted, -1 unknown */
+    int state_running;          /* DSP State Running, -1 unknown */
 };
 
 static struct calib_dsp_snapshot
@@ -1180,6 +1225,9 @@ static void calib_capture_snapshot(struct mixer *mixer, int spk,
     snap->fw_enum_id = -1;
     snap->cspl_mailbox = -1;
     snap->cal_pushed = -1;
+    snap->pcm_source_id = -1;
+    snap->state_booted = -1;
+    snap->state_running = -1;
     if (!mixer)
         return;
 
@@ -1193,6 +1241,10 @@ static void calib_capture_snapshot(struct mixer *mixer, int spk,
     /* Tinymix name check (kernel cs35l41.c SOC_SINGLE_EXT
      * "Calibration Pushed", per-amp prefix SPKn): read-only. */
     spk_ctl_int_read(mixer, spk, "Calibration Pushed", &snap->cal_pushed);
+    snap->pcm_source_id = spk_ctl_enum_id(mixer, spk, "PCM Source");
+    spk_ctl_int_read(mixer, spk, "DSP State Booted", &snap->state_booted);
+    spk_ctl_int_read(mixer, spk, "DSP State Running",
+                     &snap->state_running);
     if (spk_cspl_state_read(mixer, spk, &cspl_coeff) == 0) {
         snap->cspl_coeff = cspl_coeff;
         snap->cspl_coeff_valid = true;
@@ -1326,6 +1378,7 @@ static void *speaker_calib_thread(void *arg)
     struct calib_thread_arg *targ = (struct calib_thread_arg *)arg;
     int snd_card = targ->snd_card;
     int calibrated = 0;
+    bool gate_blocked_any = false;
     int spk;
 
     free(targ);
@@ -1392,6 +1445,7 @@ static void *speaker_calib_thread(void *arg)
                 mixer_close(gate_mixer);
                 log_dsp_path_not_ready_once("speaker calibration");
                 calib_set_spk_state(spk, CALIB_PENDING);
+                gate_blocked_any = true;
                 continue;
             }
             {
@@ -1498,6 +1552,7 @@ static void *speaker_calib_thread(void *arg)
             if (!spk_dsp_path_ready(mixer, spk)) {
                 mixer_close(mixer);
                 log_dsp_path_not_ready_once("speaker calibration");
+                gate_blocked_any = true;
                 break;
             }
 
@@ -1584,6 +1639,23 @@ static void *speaker_calib_thread(void *arg)
             if (calib_spk_state[i] == CALIB_PENDING)
                 pending_mask |= 1 << i;
         }
+        /* Record a gate-blocked finish so the per-buffer non-force
+         * kicks from dsp_test_ready can be coalesced while nothing
+         * has changed (see calib_kick_for_card).  Any other outcome
+         * clears the record. */
+        if (gate_blocked_any && calibrated == 0 && pending_mask != 0) {
+            calib_last_gate_blocked_ns = calib_now_ns();
+            calib_last_gate_blocked_mask = pending_mask;
+            for (i = 0; i < SPEAKER_ROTATION_NUM_SPK; i++) {
+                calib_last_gate_blocked_boot_gen[i] =
+                    calib_boot_generation[i];
+            }
+        } else {
+            calib_last_gate_blocked_ns = 0;
+            calib_last_gate_blocked_mask = 0;
+            memset(calib_last_gate_blocked_boot_gen, 0,
+                   sizeof(calib_last_gate_blocked_boot_gen));
+        }
         pthread_mutex_unlock(&calib_lock);
 
         ALOGI("%s: calibration worker finished: %d speaker(s) calibrated "
@@ -1599,10 +1671,19 @@ static void *speaker_calib_thread(void *arg)
             ALOGI("%s: calibration kick arrived during run and "
                   "speakers remain pending (mask 0x%x); rerunning "
                   "worker", __func__, pending_mask);
-            calib_kick_for_card(snd_card);
+            calib_kick_for_card(snd_card, true);
         }
     }
     return NULL;
+}
+
+static int64_t calib_now_ns(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
 /* Start the calibration worker if any speaker is still pending and no
@@ -1610,7 +1691,7 @@ static void *speaker_calib_thread(void *arg)
  * init, route/start/rotation applies) never wait for calibration.
  * Gated on the ACTIVE path: with ASP actually loaded the worker never
  * runs (the old code spawned it only for its gate check to fail). */
-static void calib_kick_for_card(int snd_card)
+static void calib_kick_for_card(int snd_card, bool force)
 {
     struct calib_thread_arg *arg;
     pthread_t thread;
@@ -1622,15 +1703,44 @@ static void calib_kick_for_card(int snd_card)
 
     pthread_mutex_lock(&calib_lock);
     if (calib_thread_running) {
-        /* Remember the kick: the running worker re-checks at exit
-         * and reruns if anything is still pending. */
-        calib_kick_again = true;
+        /* Force kicks are remembered for the running worker's exit
+         * rerun (a mid-run DONE->PENDING demotion must not be
+         * lost).  Coalescible (non-force) kicks arriving mid-run
+         * are dropped: the rate limiter below re-triggers within
+         * one interval once anything has changed. */
+        if (force)
+            calib_kick_again = true;
         pthread_mutex_unlock(&calib_lock);
         return;
     }
     for (i = 0; i < SPEAKER_ROTATION_NUM_SPK; i++) {
         if (calib_spk_state[i] == CALIB_PENDING)
             need = true;
+    }
+    if (need && !force && calib_last_gate_blocked_ns != 0) {
+        /* Coalesce the per-buffer warmup kicks: after a run that
+         * ended gate-blocked with nothing calibrated, identical
+         * retries within the interval cannot make progress.  Any
+         * state change (pending mask or a DSP boot generation
+         * bump, fed by every existing gate read) re-arms
+         * immediately, so the eventual triggering kick is never
+         * lost; worst-case added latency is one interval. */
+        int64_t now_ns = calib_now_ns();
+        int mask_now = 0;
+        bool same_gen = true;
+
+        for (i = 0; i < SPEAKER_ROTATION_NUM_SPK; i++) {
+            if (calib_spk_state[i] == CALIB_PENDING)
+                mask_now |= 1 << i;
+            if (calib_boot_generation[i] !=
+                calib_last_gate_blocked_boot_gen[i])
+                same_gen = false;
+        }
+        if (now_ns != 0 &&
+            now_ns - calib_last_gate_blocked_ns <
+                (int64_t)CALIB_KICK_MIN_INTERVAL_MS * 1000000 &&
+            mask_now == calib_last_gate_blocked_mask && same_gen)
+            need = false;
     }
     if (need)
         calib_thread_running = true;
@@ -1662,11 +1772,17 @@ static void calib_kick_for_card(int snd_card)
     pthread_detach(thread);
 }
 
-static void speaker_rotation_calib_kick(struct audio_device *adev)
+static void speaker_rotation_calib_kick_ex(struct audio_device *adev,
+                                           bool force)
 {
     if (!adev)
         return;
-    calib_kick_for_card(adev->snd_card);
+    calib_kick_for_card(adev->snd_card, force);
+}
+
+static void speaker_rotation_calib_kick(struct audio_device *adev)
+{
+    speaker_rotation_calib_kick_ex(adev, true);
 }
 
 void speaker_rotation_kick_calibration(struct audio_device *adev)
@@ -1734,6 +1850,10 @@ void speaker_rotation_init_dsp_path(void)
     }
     calib_thread_running = false;
     calib_kick_again = false;
+    calib_last_gate_blocked_ns = 0;
+    calib_last_gate_blocked_mask = 0;
+    memset(calib_last_gate_blocked_boot_gen, 0,
+           sizeof(calib_last_gate_blocked_boot_gen));
     pthread_mutex_unlock(&calib_lock);
 
     pthread_mutex_lock(&ch_bal_lock);
@@ -1926,7 +2046,10 @@ int speaker_rotation_dsp_test_ready(struct audio_device *adev)
      * kick here only when it did not, to avoid a redundant mid-run
      * kick_again.) */
     if (adev && flipped == 0)
-        speaker_rotation_calib_kick(adev);
+        /* Coalescible kick: this runs per out_write buffer during
+         * warmup.  Event-class kicks (init/rotation/demote) stay
+         * force and are never rate-limited. */
+        speaker_rotation_calib_kick_ex(adev, false);
 
     if (!adev || !adev->mixer ||
         !cirrus_all_dsp_path_ready(adev->mixer)) {
@@ -1970,6 +2093,69 @@ int speaker_rotation_dsp_test_ready(struct audio_device *adev)
     pthread_mutex_unlock(&dsp_gate_log_lock);
     note_dsp_gate_passed();
     return 1;
+}
+
+/*
+ * One-shot four-speaker state snapshot for the DSP warmup-timeout
+ * log in audio_hw.c.  Cold path only (called once per failed
+ * warmup cycle, not per buffer): pure observation -- no demote, no
+ * kick, no control writes, and no gate decisions; the only side
+ * effect is the same calib_note_booted() feed every existing gate
+ * read performs.  No-op when ASP is the active path.  The six
+ * state classes are printed distinctly because the kernel exposes
+ * the HALO mailbox-handshake flag ("DSP Booted") separately from
+ * the firmware load/core-run flags ("DSP State Booted/Running").
+ */
+void speaker_rotation_log_dsp_state_snapshot(struct audio_device *adev)
+{
+    struct mixer *mixer;
+    bool own_mixer = false;
+    int pending_mask = 0;
+    int spk;
+
+    if (!adev || !speaker_rotation_dsp_path_active(adev))
+        return;
+
+    /* Fresh handle preferred (coeff controls may only exist on it);
+     * fall back to the shared mixer like the gate retries do. */
+    mixer = mixer_open(adev->snd_card);
+    if (mixer)
+        own_mixer = true;
+    else
+        mixer = adev->mixer;
+    if (!mixer) {
+        ALOGE("%s: speaker_rotation_dsp_snapshot: no mixer handle",
+              __func__);
+        return;
+    }
+
+    for (spk = 1; spk <= SPEAKER_ROTATION_NUM_SPK; spk++) {
+        struct calib_dsp_snapshot snap;
+        int calib_state = calib_get_spk_state(spk);
+
+        calib_capture_snapshot(mixer, spk, &snap);
+        if (calib_state == CALIB_PENDING)
+            pending_mask |= 1 << (spk - 1);
+        ALOGE("%s: speaker_rotation_dsp_snapshot: SPK%d pcm=%s(%d) "
+              "dsp_booted=%d state_booted=%d state_running=%d "
+              "firmware=%s(%d) fw_index=%d cspl_state=%s0x%08x "
+              "mailbox=%d boot_gen=%u calib_state=%d pushed=%d",
+              __func__, spk,
+              spk_ctl_current_enum_string(mixer, spk, "PCM Source"),
+              snap.pcm_source_id, snap.booted, snap.state_booted,
+              snap.state_running,
+              spk_ctl_current_enum_string(mixer, spk,
+                                          "DSP1 Firmware"),
+              snap.fw_enum_id, snap.fw_index,
+              snap.cspl_coeff_valid ? "" : "unavailable:",
+              snap.cspl_coeff, snap.cspl_mailbox,
+              snap.boot_generation, calib_state, snap.cal_pushed);
+    }
+    ALOGE("%s: speaker_rotation_dsp_snapshot: pending_mask=0x%x "
+          "(diagnostic only; gate unchanged)", __func__, pending_mask);
+
+    if (own_mixer)
+        mixer_close(mixer);
 }
 
 /*
