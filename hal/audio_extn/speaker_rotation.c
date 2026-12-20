@@ -79,6 +79,11 @@ static int last_written_degree = -1;
  * platform_init and lazily from the rotation-apply paths once the DSP
  * gate passes.  Never blocks the caller. */
 static void speaker_rotation_calib_kick(struct audio_device *adev);
+/* R4.6 P3: bounded calib-preload kick, issued from the DSP debug
+ * apply point (before the route init that powers the firmware
+ * preload up).  No-op unless the effective calib_preload switch
+ * is on (wired to the experiment props in a later change). */
+static void speaker_rotation_calib_preload_kick(struct audio_device *adev);
 static void cirrus_stream_type_apply(struct audio_device *adev);
 /* Calibration-instance tracking (defined with the calibration state
  * below): the boot-flip tracker fed by every existing gate read of
@@ -320,6 +325,40 @@ static bool dsp_debug_props_applied = false;
 static bool dsp_debug_props_failed = false;
 static int dsp_debug_rate_prewrite = 1;
 static int dsp_debug_resume_ack_ms = 5;
+/* R4.6 P3 calib preload effective switch (default off = R4.5
+ * behaviour).  Written only by the DSP debug apply at init (under
+ * dsp_path_lock); the preload kick reads it through the helper
+ * below.  Preload completion is tracked SEPARATELY from the
+ * runtime calibration state machine (calib_spk_state / DONE
+ * snapshots further below): preload only proves the values landed
+ * in the kernel coeff cache before the first CORE_EN sync, and
+ * must never set CALIB_DONE, a staging-valid bit, or pending-mask
+ * bits -- the existing runtime worker confirmation path remains
+ * the only DONE source. */
+static bool dsp_debug_calib_preload = false;
+static bool dsp_debug_is_calib_preload(void)
+{
+    bool v;
+
+    pthread_mutex_lock(&dsp_path_lock);
+    v = dsp_debug_calib_preload;
+    pthread_mutex_unlock(&dsp_path_lock);
+    return v;
+}
+/* Per-speaker preload completion + the exact values written.
+ * Guarded by calib_lock (declared with the calibration state
+ * below).  The runtime worker compares its freshly read persist
+ * values against these and skips re-writing identical cache
+ * values, while still performing its normal DONE bookkeeping. */
+static bool calib_preload_done[SPEAKER_ROTATION_NUM_SPK];
+static uint32_t calib_preload_cal_r[SPEAKER_ROTATION_NUM_SPK];
+static uint32_t calib_preload_ambient[SPEAKER_ROTATION_NUM_SPK];
+static bool calib_preload_thread_running = false;
+/* Serializes actual CAL_* writes between the preload thread and
+ * the runtime calibration worker (both write through
+ * write_speaker_calibration()).  Held only around the write call
+ * itself, never across sleeps or mixer_open(). */
+static pthread_mutex_t calib_write_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static bool dsp_path_is_active_dsp(void)
 {
@@ -1583,7 +1622,41 @@ static void *speaker_calib_thread(void *arg)
                 break;
             }
 
+            {
+                bool preloaded = false;
+                uint32_t pre_cal_r = 0;
+                uint32_t pre_ambient = 0;
+
+                pthread_mutex_lock(&calib_lock);
+                preloaded = calib_preload_done[spk - 1];
+                pre_cal_r = calib_preload_cal_r[spk - 1];
+                pre_ambient = calib_preload_ambient[spk - 1];
+                pthread_mutex_unlock(&calib_lock);
+                if (preloaded && pre_cal_r == cal_r &&
+                    pre_ambient == ambient) {
+                    /* R4.6 P3: identical values already landed in
+                     * the coeff cache before the first CORE_EN
+                     * sync (and this runtime gate proves the DSP
+                     * path is up, so that sync has happened).
+                     * Skip the rewrite; the DONE confirmation
+                     * below still runs exactly as before --
+                     * preload never sets DONE by itself. */
+                    calib_capture_snapshot(mixer, spk, &done_snap);
+                    have_done_snap = true;
+                    done = true;
+                    ALOGI("%s: SPK%d calibration values identical "
+                          "to the pre-first-CORE_EN preload "
+                          "(cal_r %u, ambient %u); skipping "
+                          "rewrite, runtime DONE confirmation "
+                          "only", __func__, spk, cal_r, ambient);
+                    mixer_close(mixer);
+                    break;
+                }
+            }
+
+            pthread_mutex_lock(&calib_write_lock);
             ret = write_speaker_calibration(mixer, spk, cal_r, ambient);
+            pthread_mutex_unlock(&calib_write_lock);
             if (ret == 0) {
                 /* Bind DONE to the instance just written to,
                  * captured on this same fresh mixer before close. */
@@ -1817,6 +1890,219 @@ void speaker_rotation_kick_calibration(struct audio_device *adev)
     speaker_rotation_calib_kick(adev);
 }
 
+/*
+ * R4.6 P3 calibration preload (experiment-gated, default off).
+ *
+ * Stock restores its order here: audio_extn_spkr_prot_calib_init()
+ * writes CAL_R -> CAL_STATUS(0x01000000) -> CAL_CHECKSUM(cal_r+1)
+ * -> CAL_AMBIENT synchronously from platform_init, retrying a
+ * missing CAL_R control 10x100ms with a fresh mixer, so the coeffs
+ * sit in the kernel coeff cache and wm_coeff_sync_controls()
+ * pushes them into DSP memory before the first CORE_EN.  The
+ * retry budget exists because the CAL_* controls are created by
+ * the protection firmware preload (boot_work), which the route
+ * init immediately after our apply point powers up.
+ *
+ * This thread reproduces that order off the init thread: kicked
+ * from speaker_rotation_apply_dsp_debug_props() (after the DSP
+ * mixer file resolved, before audio_route_init applies
+ * Preload Switch=1), it reads the REAL persist files with the
+ * existing read_calibration_file() parser and writes through the
+ * existing write_speaker_calibration() (same byte order and
+ * checksum).  Missing controls are retried inside the bounded
+ * stock budget (10x fresh mixer_open, 100ms apart); no value is
+ * ever fabricated, nothing is written to persist, and no
+ * recalibration is triggered.
+ *
+ * DONE separation is structural: this path touches only
+ * calib_preload_done[]/the cached values (guarded by calib_lock)
+ * and never calib_spk_state, calib_done_snapshot, or any
+ * staging-valid/pending-mask state.  The runtime worker above
+ * remains the only source of CALIB_DONE; when it later confirms
+ * the DSP path up and finds preload values identical to its
+ * fresh file reads it skips the rewrite but still confirms.
+ * Preload writes once per amp per HAL boot (guard:
+ * calib_preload_done); a file that is unavailable/invalid now
+ * leaves preload_done clear and the runtime worker path
+ * unchanged as the fallback.
+ *
+ * Concurrency: CAL writes are serialized against the runtime
+ * worker with calib_write_lock (held only around the write call,
+ * never across the retry sleep/mixer_open).
+ */
+static void *speaker_calib_preload_thread(void *arg)
+{
+    struct calib_thread_arg *targ = (struct calib_thread_arg *)arg;
+    int snd_card = targ->snd_card;
+    int spk;
+
+    free(targ);
+
+    for (spk = 1; spk <= SPEAKER_ROTATION_NUM_SPK; spk++) {
+        char path[64];
+        uint32_t cal_r = 0;
+        uint32_t ambient = 0;
+        bool already = false;
+        bool done = false;
+        int attempt;
+        int ret;
+
+        pthread_mutex_lock(&calib_lock);
+        already = calib_preload_done[spk - 1];
+        pthread_mutex_unlock(&calib_lock);
+        if (already)
+            continue;
+
+        snprintf(path, sizeof(path), "/mnt/vendor/persist/audio/spk_%d_cal_r",
+                 spk);
+        ret = read_calibration_file(path, &cal_r);
+        if (ret < 0) {
+            ALOGW("%s: SPK%d: calib preload skipped (%s unreadable, "
+                  "ret %d); runtime worker path unchanged",
+                  __func__, spk, path, ret);
+            continue;
+        }
+        snprintf(path, sizeof(path),
+                 "/mnt/vendor/persist/audio/spk_%d_ambient", spk);
+        ret = read_calibration_file(path, &ambient);
+        if (ret < 0) {
+            ALOGW("%s: SPK%d: calib preload skipped (%s unreadable, "
+                  "ret %d); runtime worker path unchanged",
+                  __func__, spk, path, ret);
+            continue;
+        }
+        if (cal_r == 0xffffffffu || ambient == 0xffffffffu) {
+            ALOGE("%s: SPK%d: calib preload skipped, 0xffffffff "
+                  "sentinel is invalid (cal_r %u, ambient %u); "
+                  "runtime worker path unchanged", __func__, spk,
+                  cal_r, ambient);
+            continue;
+        }
+
+        for (attempt = 0; attempt < CALIB_POLL_ATTEMPTS && !done;
+             attempt++) {
+            struct mixer *mixer;
+            bool last_attempt = attempt == CALIB_POLL_ATTEMPTS - 1;
+
+            mixer = mixer_open(snd_card);
+            if (!mixer) {
+                ALOGW("%s: SPK%d: calib preload mixer_open(%d) "
+                      "failed, attempt %d", __func__, spk, snd_card,
+                      attempt + 1);
+                if (!last_attempt)
+                    usleep(CALIB_POLL_DELAY_US);
+                continue;
+            }
+
+            pthread_mutex_lock(&calib_write_lock);
+            ret = write_speaker_calibration(mixer, spk, cal_r, ambient);
+            pthread_mutex_unlock(&calib_write_lock);
+
+            if (ret == 0) {
+                uint32_t readback = 0;
+                bool readback_ok = false;
+                struct mixer_ctl *ctl =
+                    find_spk_ctl(mixer, spk, "CAL_R", NULL, 0);
+
+                if (ctl &&
+                    mixer_ctl_get_array(ctl, &readback,
+                                        sizeof(readback)) == 0)
+                    readback_ok = true;
+                ALOGI("%s: calib preload done SPK%d cal_r=%u "
+                      "ambient=%u ts_ns=%lld readback_cal_r=%s0x%08x "
+                      "expected=0x%08x (coeff cache only, runtime "
+                      "DONE confirmation still pending)",
+                      __func__, spk, cal_r, ambient,
+                      (long long)calib_now_ns(),
+                      readback_ok ? "" : "unavailable:",
+                      readback, calib_bswap32(cal_r));
+                pthread_mutex_lock(&calib_lock);
+                calib_preload_done[spk - 1] = true;
+                calib_preload_cal_r[spk - 1] = cal_r;
+                calib_preload_ambient[spk - 1] = ambient;
+                pthread_mutex_unlock(&calib_lock);
+                done = true;
+            }
+            mixer_close(mixer);
+
+            if (!done && ret == -ENOENT) {
+                /* CAL_* controls not created yet (firmware preload
+                 * still running): bounded stock retry. */
+                if (!last_attempt)
+                    usleep(CALIB_POLL_DELAY_US);
+            } else if (!done) {
+                ALOGW("%s: SPK%d: calib preload write failed "
+                      "transiently (ret %d); runtime worker path "
+                      "unchanged", __func__, spk, ret);
+                break;
+            }
+        }
+        if (!done)
+            ALOGW("%s: SPK%d: calib preload not completed within "
+                  "the bounded budget; runtime worker path "
+                  "unchanged", __func__, spk);
+    }
+
+    pthread_mutex_lock(&calib_lock);
+    calib_preload_thread_running = false;
+    pthread_mutex_unlock(&calib_lock);
+    return NULL;
+}
+
+static void speaker_rotation_calib_preload_kick(struct audio_device *adev)
+{
+    struct calib_thread_arg *arg;
+    pthread_t thread;
+    bool all_done = true;
+    int i;
+
+    if (!adev || !dsp_debug_is_calib_preload())
+        return;
+
+    pthread_mutex_lock(&calib_lock);
+    if (calib_preload_thread_running) {
+        pthread_mutex_unlock(&calib_lock);
+        return;
+    }
+    for (i = 0; i < SPEAKER_ROTATION_NUM_SPK; i++) {
+        if (!calib_preload_done[i])
+            all_done = false;
+    }
+    if (all_done) {
+        pthread_mutex_unlock(&calib_lock);
+        return;
+    }
+    calib_preload_thread_running = true;
+    pthread_mutex_unlock(&calib_lock);
+
+    arg = malloc(sizeof(*arg));
+    if (!arg) {
+        pthread_mutex_lock(&calib_lock);
+        calib_preload_thread_running = false;
+        pthread_mutex_unlock(&calib_lock);
+        ALOGW("%s: calib preload allocation failed, preload "
+              "skipped this boot (runtime worker path unchanged)",
+              __func__);
+        return;
+    }
+    arg->snd_card = adev->snd_card;
+
+    if (pthread_create(&thread, NULL, speaker_calib_preload_thread,
+                       arg) != 0) {
+        free(arg);
+        pthread_mutex_lock(&calib_lock);
+        calib_preload_thread_running = false;
+        pthread_mutex_unlock(&calib_lock);
+        ALOGW("%s: calib preload thread creation failed, preload "
+              "skipped this boot (runtime worker path unchanged)",
+              __func__);
+        return;
+    }
+    pthread_detach(thread);
+    ALOGI("%s: calib preload thread kicked (bounded stock retry, "
+          "coeff cache only)", __func__);
+}
+
 int speaker_rotation_calib_init(struct audio_device *adev)
 {
     /* Asynchronous equivalent of the stock synchronous
@@ -1882,6 +2168,13 @@ void speaker_rotation_init_dsp_path(void)
     dsp_debug_props_failed = false;
     dsp_debug_rate_prewrite = 1;
     dsp_debug_resume_ack_ms = 5;
+    dsp_debug_calib_preload = false;
+    for (i = 0; i < SPEAKER_ROTATION_NUM_SPK; i++) {
+        calib_preload_done[i] = false;
+        calib_preload_cal_r[i] = 0;
+        calib_preload_ambient[i] = 0;
+    }
+    calib_preload_thread_running = false;
     calib_last_gate_blocked_mask = 0;
     memset(calib_last_gate_blocked_boot_gen, 0,
            sizeof(calib_last_gate_blocked_boot_gen));
@@ -2028,6 +2321,12 @@ int speaker_rotation_apply_dsp_debug_props(struct audio_device *adev,
                   (rate == 0 && ack == 5) ? 'B' :
                   (rate == 1) ? 'C' : 'D',
                   rate, ack, raw_rate, raw_ack);
+        /* R4.6 P3: kick the calib preload (no-op unless the
+         * effective calib_preload switch is on).  This is the
+         * last point before audio_route_init applies the Preload
+         * switch, so the bounded retry overlaps the firmware
+         * preload exactly like stock. */
+        speaker_rotation_calib_preload_kick(adev);
         if (own_mixer)
             mixer_close(mixer);
         return invalid ? -EIO : 0;
