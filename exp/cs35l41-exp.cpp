@@ -31,7 +31,9 @@
  * Modes (argv[1], default "push"):
  *   push    Compute the effective experiment vector (defaults ->
  *           persist.vendor.dsp.exp_group -> individual
- *           persist.vendor.dsp.* overrides, exactly the
+ *           persist.vendor.dsp.* overrides; a PRESENT individual
+ *           prop always wins over the group column, even when its
+ *           value equals the default -- exactly the
  *           speaker_rotation.c semantics), write every DSP-debug
  *           kcontrol on SPK1..SPK4 via tinyalsa with readback, print
  *           requested vs readback per amp/switch.  Exit 0 only when
@@ -39,8 +41,10 @@
  *           was invalid (mirrors speaker_rotation_apply_dsp_debug_props
  *           returning -EIO on invalid raws).
  *   verify  Read-only.  Per amp: all DSP-debug switches, CSPL_STATE
- *           coeff value (decoded), "SPKn DSP Booted".  Prints whether
- *           the release PASS criteria hold.  Never writes.
+ *           coeff value (decoded), "SPKn DSP Booted", plus the
+ *           expected vector from the same compute_effective() used
+ *           by push and a mismatch count against it.  Never writes,
+ *           exit code unchanged.
  *   release Verify first (all amps: CSPL_STATE == RUNNING, no ERROR,
  *           Mute Gate currently closed (1)); only then write
  *           "DSP Debug Mute Gate" = 0 on all amps with readback.
@@ -54,7 +58,13 @@
  * stock path cannot link speaker_rotation.c; keep the two tables in
  * sync manually (R4.7 columns dc_fix/pll_force added in both).
  * virt2_read and mute_gate have no group column (individual props
- * only, defaults 0/1) in both copies.
+ * only, defaults 0/1) in both copies.  CROSS-REF: speaker_rotation.c
+ * comments (struct dsp_debug_effective / dsp_debug_group_vector /
+ * speaker_rotation_apply_dsp_debug_props) point back here; any
+ * change to defaults, group columns, prop names (incl. the
+ * w1_prewrite/w1 and delta/delta_init aliases) or the
+ * defaults < group < present-single precedence MUST be applied in
+ * both files.
  *
  * Kernel CSPL_STATE values (coeff control, kernel cs35l41.h
  * enum cs35l41_cspl_st): RUNNING=0, ERROR=1, MUTED=2, REINITING=3,
@@ -118,7 +128,21 @@ const Effective kDefaults = {1, 0, 0, 0, 0, 1, 5, 1, 0, 1, 0, 1};
  *   G0 dc=0 pll=1   G1 dc=0 pll=1   G2 dc=1 pll=1
  *   G3 dc=0 pll=0   G4 dc=1 pll=0   G5 dc=1 pll=0
  * G6 (R4.6 only) keeps the kernel defaults dc=0 pll=1.
- * Every group sets poll=1, ack=20; rate stays 1. */
+ * Every group sets poll=1, ack=20; rate stays 1.
+ * Full table (defaults w1=1 calib=0 delta=0 none=0 poll=0 rate=1
+ * ack=5 fs_gate=1 dc=0 pll=1 virt2=0 mgate=1):
+ *   G0: poll=1 ack=20
+ *   G1: w1=0 poll=1 ack=20
+ *   G2: calib=1 poll=1 ack=20
+ *   G3: delta=1 poll=1 ack=20 fs_gate=0
+ *   G4: calib=1 delta=1 poll=1 ack=20 fs_gate=0
+ *   G5: w1=0 calib=1 delta=1 poll=1 ack=20 fs_gate=0
+ *   G6: w1=0 calib=1 delta=1 none=1 poll=1 ack=20 fs_gate=0
+ * (dc/pll per the line above; virt2_read/mute_gate: no column.)
+ * The R4.6-era ack=20 / w1=0 / poll=1 / fs_gate=0 columns are kept
+ * for group-only runs, but a PRESENT individual single always wins
+ * over them (see compute_effective), so the fixed test matrix --
+ * which sets every single explicitly -- is unaffected by them. */
 Effective group_vector(const char* group) {
     Effective eff = kDefaults;
     if (strcmp(group, "G0") == 0) {
@@ -186,6 +210,22 @@ bool parse_override(const std::string& raw, int current, int* out,
 
 std::string get_prop(const char* name, const char* def) {
     return android::base::GetProperty(name, def);
+}
+
+/* First-present prop lookup for renamed singles: the test protocol
+ * (DSP-TEST SS1/SS4) writes persist.vendor.dsp.w1_prewrite and
+ * persist.vendor.dsp.delta, while the R4.5/R4.6 HAL code read the
+ * shorter names .w1 / .delta_init.  Read the protocol name first
+ * and fall back to the legacy alias only when the protocol prop is
+ * unset (empty), so either spelling wins over the group column
+ * but the protocol spelling takes precedence when both are set.
+ * Mirror of speaker_rotation.c (same fallback order there). */
+std::string get_prop_first_present(const char* primary,
+                                   const char* fallback) {
+    std::string value = get_prop(primary, "");
+    if (!value.empty())
+        return value;
+    return get_prop(fallback, "");
 }
 
 /* "SPKn <suffix>" integer read consistency: 0 on success. */
@@ -333,19 +373,37 @@ void print_effective(const char* tag, const char* group,
 
 /* Compute the effective vector from properties (mirror of
  * speaker_rotation_apply_dsp_debug_props() prop handling).
+ * Precedence (single authoritative semantics, both implementations
+ * identical): defaults < exp_group column < PRESENT individual
+ * prop.  "Present" means the prop is set at all (non-empty raw);
+ * its value then wins even when it equals the default -- e.g. an
+ * explicit resume_ack_ms=5 must beat a group column of ack=20, and
+ * an explicit w1_prewrite=1 must beat a group column of w1=0.
+ * rate_prewrite/resume_ack_ms are therefore read with an empty
+ * (unset) default, NOT with "1"/"5": the old code defaulted them
+ * to "1"/"5" and then only assigned on "0"/"20", so an explicitly
+ * set "5" was indistinguishable from unset and the group value
+ * silently won (the R4.7 device-test ack=20 defect).
  * *invalid_out is set when any raw value (group or individual) was
  * unparseable. */
 Effective compute_effective(bool* invalid_out) {
     bool invalid = false;
     std::string raw_group = get_prop("persist.vendor.dsp.exp_group", "");
-    std::string raw_w1 = get_prop("persist.vendor.dsp.w1", "");
+    /* Protocol spellings first, legacy aliases as fallback (see
+     * get_prop_first_present). */
+    std::string raw_w1 =
+        get_prop_first_present("persist.vendor.dsp.w1_prewrite",
+                               "persist.vendor.dsp.w1");
     std::string raw_calib = get_prop("persist.vendor.dsp.calib_preload", "");
-    std::string raw_delta = get_prop("persist.vendor.dsp.delta_init", "");
+    std::string raw_delta =
+        get_prop_first_present("persist.vendor.dsp.delta",
+                               "persist.vendor.dsp.delta_init");
     std::string raw_none = get_prop("persist.vendor.dsp.none_handshake", "");
     std::string raw_poll = get_prop("persist.vendor.dsp.state_poll", "");
     std::string raw_gate = get_prop("persist.vendor.dsp.fs_running_gate", "");
-    std::string raw_rate = get_prop("persist.vendor.dsp.rate_prewrite", "1");
-    std::string raw_ack = get_prop("persist.vendor.dsp.resume_ack_ms", "5");
+    /* Empty default = unset sentinel (see precedence note above). */
+    std::string raw_rate = get_prop("persist.vendor.dsp.rate_prewrite", "");
+    std::string raw_ack = get_prop("persist.vendor.dsp.resume_ack_ms", "");
     std::string raw_dc = get_prop("persist.vendor.dsp.dc_fix", "");
     std::string raw_pll = get_prop("persist.vendor.dsp.pll_force", "");
     std::string raw_virt2 = get_prop("persist.vendor.dsp.virt2_read", "");
@@ -371,13 +429,16 @@ Effective compute_effective(bool* invalid_out) {
     parse_override(raw_pll, eff.pll_force, &eff.pll_force, &invalid);
     parse_override(raw_virt2, eff.virt2_read, &eff.virt2_read, &invalid);
     parse_override(raw_mgate, eff.mute_gate, &eff.mute_gate, &invalid);
-    if (raw_rate == "0")
-        eff.rate = 0;
-    else if (raw_rate != "1")
-        invalid = true;
-    if (raw_ack == "20")
+    /* rate is a 0/1 switch: present "0"/"1" both win (parse_override
+     * keeps the group value only when unset/invalid). */
+    parse_override(raw_rate, eff.rate, &eff.rate, &invalid);
+    /* ack takes 5 or 20: a present value wins in BOTH cases; unset
+     * keeps the group column. */
+    if (raw_ack == "5")
+        eff.ack = 5;
+    else if (raw_ack == "20")
         eff.ack = 20;
-    else if (raw_ack != "5")
+    else if (!raw_ack.empty())
         invalid = true;
 
     if (invalid) {
@@ -497,21 +558,36 @@ int mode_verify(struct mixer* mixer, int card) {
            mixer_get_name(mixer) != nullptr ? mixer_get_name(mixer)
                                             : "(unknown)");
     int mask = snapshot_verify(mixer, true);
+    /* Expected vector through the SAME compute_effective() the
+     * push paths use (read-only: no writes, exit code unchanged).
+     * Printed so a verify transcript shows both what the props
+     * demand and what the kernel holds, per switch below. */
+    bool invalid = false;
+    Effective eff = compute_effective(&invalid);
+    std::string raw_group = get_prop("persist.vendor.dsp.exp_group", "");
+    print_effective("VERIFY-EXPECTED", raw_group.c_str(), eff, invalid);
     /* Full switch dump (read-only) for the experiment log. */
+    int mismatches = 0;
     for (int spk = 1; spk <= kNumSpk; spk++) {
         printf("SPK%d switches:", spk);
         for (size_t i = 0;
              i < sizeof(kSwitches) / sizeof(kSwitches[0]); i++) {
             int v = -1;
             int rc = spk_int_read(mixer, spk, kSwitches[i].suffix, &v);
-            if (rc == 0)
+            if (rc == 0) {
                 printf(" %s=%d", kSwitches[i].suffix, v);
-            else
+                if (v != eff.*(kSwitches[i].field))
+                    mismatches++;
+            } else {
                 printf(" %s=missing", kSwitches[i].suffix);
+                mismatches++;
+            }
         }
         printf("\n");
     }
     fflush(stdout);
+    printf("VERIFY expected-mismatches=%d invalid_raw=%d\n", mismatches,
+           invalid ? 1 : 0);
     printf("VERIFY running_mask=0x%x (%s)\n", mask,
            mask == 0xf ? "ALL-RUNNING" : "NOT-ALL-RUNNING");
     return 0;
